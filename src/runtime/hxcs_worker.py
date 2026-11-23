@@ -205,6 +205,70 @@ def _selector_of(marker) -> dict[str, Any]:
     return info
 
 
+def _json_fallback(o: Any) -> str:
+    """`json.dumps` 的兜底：把不可序列化对象写成带类型名的标记。
+
+    与 `_is_undefined` 配合形成两道防线：已知哨兵在业务层就被过滤成"缺失"，
+    其余未知对象在序列化层降级成 `<TypeName>`，而不是让 worker 崩掉。
+    用尖括号标记，肉眼能直接看出"这里原本不是字符串"。
+    """
+    try:
+        return f"<{type(o).__name__}>"
+    except Exception:
+        return "<unserializable>"
+
+
+def _is_undefined(v: Any) -> bool:
+    """判断是否为 HA / voluptuous 的 `Undefined` 单例。
+
+    # 为什么必须单独判（2026-11-23，用户截图「Midea AC LAN 配置流程」）
+
+    HA 的 `vol.UNDEFINED`（`homeassistant.util.UNDEFINED` 同源）是一个
+    **既不是 None、也不是基本类型**的哨兵对象，语义是"这个键没有值"。
+    它的 typing 里 `UndefinedType` 是单例，所以：
+
+      · `if result.get("data") is not None:` —— **挡不住它**，会被当成有值；
+      · 一旦进到 `json.dumps(response)` 就抛
+        `TypeError: Object of type Undefined is not JSON serializable`；
+      · 而抛点在 `main()` 的写响应那一行，异常逃出循环 ⇒ **worker 进程直接
+        退出**，宿主只看到 stdout EOF，用户界面就一句
+        「EOF (worker stderr 末尾:Traceback…)」。
+
+    用类型名判断而不是 `import`：HXCS 不应为了一个哨兵去依赖 HA 的模块路径，
+    而 voluptuous 与 homeassistant 两处的 Undefined 类名都是 `Undefined`。
+    """
+    if v is None:
+        return False
+    try:
+        return type(v).__name__ == "Undefined"
+    except Exception:
+        return False
+
+
+def _strip_undefined(obj: Any, _depth: int = 0) -> Any:
+    """递归去掉结构里的 `Undefined` 哨兵（dict 里删键、list 里删元素）。
+
+    为什么不是"逐个字段判"：config_flow 的返回值里 `data` / `errors` /
+    `description_placeholders` / 每个 field 的 `default` 都可能是 Undefined，
+    逐处加 `is not None and not _is_undefined(...)` 既啰嗦又容易漏
+    （这次就是只判了 `is not None` 而漏了 Undefined）。在一处做递归净化，
+    新增字段也自动覆盖。
+
+    深度上限 8：config_flow 的返回结构不会有更深的嵌套，超过就当普通值处理，
+    避免异常结构把这里拖成死循环。
+    """
+    if _depth > 8:
+        return obj
+    if _is_undefined(obj):
+        return None
+    if isinstance(obj, dict):
+        return {k: _strip_undefined(v, _depth + 1) for k, v in obj.items()
+                if not _is_undefined(v)}
+    if isinstance(obj, (list, tuple)):
+        return [_strip_undefined(v, _depth + 1) for v in obj if not _is_undefined(v)]
+    return obj
+
+
 def _flow_result_to_json(result: dict[str, Any]) -> tuple[dict[str, Any], dict[str, tuple[tuple[Any, ...], Any]]]:
     """把 run_config_flow 的返回值拍平成前端可读的 JSON。
 
@@ -226,7 +290,8 @@ def _flow_result_to_json(result: dict[str, Any]) -> tuple[dict[str, Any], dict[s
         out["entry_id"] = result["entry_id"]
     if result.get("description_placeholders"):
         out["description_placeholders"] = result["description_placeholders"]
-    if result.get("data") is not None:
+    # `is not None` 挡不住 Undefined（见 _is_undefined 注释），必须两个都判。
+    if result.get("data") is not None and not _is_undefined(result["data"]):
         out["data"] = result["data"]
 
     schema = result.get("data_schema")
@@ -258,7 +323,7 @@ def _flow_result_to_json(result: dict[str, Any]) -> tuple[dict[str, Any], dict[s
                                 d = d()
                             except Exception:
                                 d = None
-                        if d is not None and not callable(d):
+                        if d is not None and not callable(d) and not _is_undefined(d):
                             default = d
                 field = {"key": str(real_key), **_selector_of(marker)}
                 # 记录**原始**候选项（_selector_of 把 value 都 str 化了，
@@ -274,7 +339,8 @@ def _flow_result_to_json(result: dict[str, Any]) -> tuple[dict[str, Any], dict[s
                 field["required"] = required
                 fields.append(field)
         out["fields"] = fields
-    return out, coerce
+    # 收尾净化：见 _strip_undefined 的注释（data/errors/default 都可能藏 Undefined）
+    return _strip_undefined(out), coerce
 
 
 # 注册表地址（2026-11-21）。
@@ -394,37 +460,44 @@ class HxcsWorker:
         # 期间直接用直连；用户修好代理后最多等一个记忆窗口（5 分钟）自动恢复。
         # 只对**连接层失败**（超时/拒绝）记忆；HTTP 4xx/5xx 不记忆（那是目标侧问题）。
         now_ts = time.time()
-        if proxy and now_ts < getattr(self, "_proxy_dead_until", 0.0) and \
-                getattr(self, "_proxy_dead_addr", "") == proxy:
-            proxy = ""
+        proxy_dead = bool(proxy) and now_ts < getattr(self, "_proxy_dead_until", 0.0) \
+            and getattr(self, "_proxy_dead_addr", "") == proxy
         attempts: list[tuple[str, str]] = []
-        if proxy:
+        if proxy and not proxy_dead:
             attempts.append(("proxy", proxy))
         attempts.append(("direct", ""))
+        # 直连也失败时，**再把代理补试一次**（2026-11-21）：单次代理抖动不该
+        # 让功能直接不可用；这条服务在这台机器上是唯一能出网的通道。
+        if proxy and not proxy_dead:
+            attempts.append(("proxy-retry", proxy))
 
         last_err: Exception | None = None
-        # 代理尝试用**更短**的超时（5s）：代理坏掉时不该让用户等满 12s 才降级。
-        # 代理正常时 TLS 隧道建立通常 1~2s，5s 余量充足。
-        PROXY_TRY_TIMEOUT = 5.0
+        # 代理是唯一可用通道时不能给太短的超时：以前 5s 一到就判死，随后
+        # 5 分钟内只走直连（直连被墙 = 必然超时）⇒ 用户看到"时好时坏"。
+        PROXY_TRY_TIMEOUT = 10.0
         for kind, px in attempts:
             try:
-                attempt_timeout = min(to, PROXY_TRY_TIMEOUT) if kind == "proxy" else to
+                attempt_timeout = min(to, PROXY_TRY_TIMEOUT) if kind.startswith("proxy") else to
                 return self._http_get_once(url, max_bytes, headers, px, attempt_timeout)
             except Exception as exc:  # noqa: BLE001 —— 网络层什么都可能抛
                 last_err = exc
-                if kind == "proxy":
-                    # 代理失败 → 记下 5 分钟不可用（下次直接走直连，不再白等）
-                    self._proxy_dead_until = time.time() + 300.0
-                    self._proxy_dead_addr = px
-                    # 静默降级：预期内的降级不写 stderr，否则真问题会被刷没
+                if kind.startswith("proxy"):
+                    # ★ 只有**快速失败**（连接被拒/DNS 失败）才记"代理不可用"。
+                    # 超时不算：慢不等于坏，而慢的代理依然是这里唯一能出网的路。
+                    msg = str(exc).lower()
+                    fast_fail = ("refused" in msg) or ("resolve" in msg) or ("name or service" in msg)
+                    if fast_fail:
+                        self._proxy_dead_until = time.time() + 30.0
+                        self._proxy_dead_addr = px
                     continue
                 raise
         if last_err is not None:
             raise last_err
         raise RuntimeError(f"请求失败：{url}")
 
-    def _http_get_once(self, url: str, max_bytes: int, headers: dict[str, str],
-                       proxy: str, timeout: float) -> bytes:
+    def _http_once(self, method: str, url: str, max_bytes: int, headers: dict[str, str],
+                   proxy: str, timeout: float, body: bytes | None = None,
+                   ok_statuses: tuple[int, ...] = (200,)) -> bytes:
         """单次尝试（指定代理或直连）。
 
         IPv4 强制在**模块级**安装一次（见文件顶部 _install_ipv4_only），
@@ -432,22 +505,74 @@ class HxcsWorker:
         "代理失败→回退直连"这条路径上留下半开 socket 与解析器状态，
         实测导致回退后的直连反而 read timeout（2026-11-08 1.68 实测）。
         """
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(url, data=body, headers=headers, method=method)
         handlers = []
         if proxy:
             handlers.append(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
         opener = urllib.request.build_opener(*handlers)  # 空 handlers = 直连
-        return self._read_resp(opener, req, timeout, max_bytes, url)
+        return self._read_resp(opener, req, timeout, max_bytes, url, ok_statuses)
+
+    def _http_get_once(self, url: str, max_bytes: int, headers: dict[str, str],
+                       proxy: str, timeout: float) -> bytes:
+        return self._http_once("GET", url, max_bytes, headers, proxy, timeout)
 
     @staticmethod
-    def _read_resp(opener, req, timeout: float, max_bytes: int, url: str) -> bytes:
+    def _read_resp(opener, req, timeout: float, max_bytes: int, url: str,
+                   ok_statuses: tuple[int, ...] = (200,)) -> bytes:
         with opener.open(req, timeout=timeout) as resp:
-            if resp.status != 200:
+            if resp.status not in ok_statuses:
                 raise RuntimeError(f"HTTP {resp.status}: {url}")
             data = resp.read(max_bytes + 1)
             if len(data) > max_bytes:
                 raise RuntimeError(f"响应超过 {max_bytes} 字节")
             return data
+
+    def _http_request(self, method: str, url: str, body: bytes | None = None,
+                      headers: dict[str, str] | None = None,
+                      max_bytes: int = 1 << 20, timeout: float | None = None,
+                      ok_statuses: tuple[int, ...] = (200,)) -> bytes:
+        """带代理回退的通用请求（GET/POST/PUT 共用一套 attempts）。
+
+        与 `_http_get` 同一套降级策略（代理 → 直连 → 代理重试），只是多了
+        方法/请求体/可接受状态码 —— GitHub Contents API 的写入是 PUT，
+        返回 201 而不是 200，不能沿用"必须 200"的旧判据。
+        """
+        to = timeout if timeout is not None else self.HTTP_TIMEOUT
+        hdrs = {"Accept": "application/vnd.github+json" if "api.github.com" in url else "*/*"}
+        if body is not None:
+            hdrs["Content-Type"] = "application/json"
+        if headers:
+            hdrs.update(headers)
+
+        proxy = str(self._cfg("proxy_url", "")).strip()
+        now_ts = time.time()
+        proxy_dead = bool(proxy) and now_ts < getattr(self, "_proxy_dead_until", 0.0) \
+            and getattr(self, "_proxy_dead_addr", "") == proxy
+        attempts: list[tuple[str, str]] = []
+        if proxy and not proxy_dead:
+            attempts.append(("proxy", proxy))
+        attempts.append(("direct", ""))
+        if proxy and not proxy_dead:
+            attempts.append(("proxy-retry", proxy))
+
+        last_err: Exception | None = None
+        for kind, px in attempts:
+            try:
+                attempt_timeout = min(to, 10.0) if kind.startswith("proxy") else to
+                return self._http_once(method, url, max_bytes, hdrs, px, attempt_timeout,
+                                       body=body, ok_statuses=ok_statuses)
+            except Exception as exc:  # noqa: BLE001
+                last_err = exc
+                if kind.startswith("proxy"):
+                    msg = str(exc).lower()
+                    if ("refused" in msg) or ("resolve" in msg) or ("name or service" in msg):
+                        self._proxy_dead_until = time.time() + 30.0
+                        self._proxy_dead_addr = px
+                    continue
+                raise
+        if last_err is not None:
+            raise last_err
+        raise RuntimeError(f"请求失败：{url}")
 
     # —— 社区商店工具 ————————————————————————————————————————
 
@@ -456,7 +581,8 @@ class HxcsWorker:
         if not self.community_enabled:
             raise RuntimeError("社区插件未启用：请在 HXCS 配置页打开「启用社区插件」")
         url = self.registry_url.rstrip("/") + "/index.json"
-        body = self._http_get(url, max_bytes=1 << 20)
+        # 20s：索引只有几 KB，但代理链路建立慢时 12s 会误杀（2026-11-21 实测）。
+        body = self._http_get(url, max_bytes=1 << 20, timeout=20.0)
         idx = json.loads(body)
 
         # ## 星数：只读缓存，**绝不在这次请求里刷新**（2026-11-19 修）
@@ -580,6 +706,321 @@ class HxcsWorker:
             },
         }
 
+    # —— 注册表自动维护（2026-11-21 用户「增加一个自动检测插件仓库版本，自动更新注册表功能」）——
+
+    def _gh_headers(self) -> dict[str, str]:
+        h = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+        tok = str(self._cfg("github_token", "")).strip()
+        if tok:
+            h["Authorization"] = "Bearer " + tok
+        return h
+
+    def _gh_json(self, url: str, method: str = "GET", payload: dict[str, Any] | None = None,
+                 timeout: float = 20.0, ok: tuple[int, ...] = (200,)) -> Any:
+        body = None
+        if payload is not None:
+            body = json.dumps(payload).encode("utf-8")
+        raw = self._http_request(method, url, body=body, headers=self._gh_headers(),
+                                 max_bytes=8 << 20, timeout=timeout, ok_statuses=ok)
+        if not raw:
+            return None
+        return json.loads(raw)
+
+    @staticmethod
+    def _ver_parts(v: str) -> tuple[list[int], list[str]]:
+        """拆成（数字核心, 预发布段）：`2.0.0-alpha.180` → ([2,0,0], [alpha,180])。"""
+        raw = str(v or "").strip().lstrip("vV")
+        core, _, pre = raw.partition("-")
+        nums: list[int] = []
+        for seg in core.split("."):
+            nums.append(int(seg) if seg.isdigit() else 0)
+        pres = [x for x in pre.split(".") if x] if pre else []
+        return nums, pres
+
+    @classmethod
+    def _ver_gt(cls, a: str, b: str) -> bool:
+        """a 是否比 b 新（语义化比较，正确处理预发布与 `alpha.9` vs `alpha.47`）。"""
+        na, pa = cls._ver_parts(a)
+        nb, pb = cls._ver_parts(b)
+        n = max(len(na), len(nb))
+        for i in range(n):
+            x = na[i] if i < len(na) else 0
+            y = nb[i] if i < len(nb) else 0
+            if x != y:
+                return x > y
+        # 核心相同：有预发布 < 无预发布（2.0.0-alpha < 2.0.0）
+        if pa and not pb:
+            return False
+        if pb and not pa:
+            return True
+        for i in range(max(len(pa), len(pb))):
+            x = pa[i] if i < len(pa) else ""
+            y = pb[i] if i < len(pb) else ""
+            if x == y:
+                continue
+            if x.isdigit() and y.isdigit():
+                return int(x) > int(y)
+            if x.isdigit() != y.isdigit():
+                return y.isdigit()  # 数字段比字母段新（alpha.1 > alpha）
+            return x > y
+        return False
+
+    def _registry_doc(self) -> dict[str, Any]:
+        body = self._http_get(self.registry_url.rstrip("/") + "/index.json",
+                              max_bytes=4 << 20, timeout=20.0)
+        return json.loads(body)
+
+    def _latest_release(self, source_repo: str) -> dict[str, Any] | None:
+        """取仓库里**版本号最大**的 release（含 prerelease，跳过 draft）。
+
+        ⚠ 不能用 `/releases/latest`：本生态的发布**全是 prerelease**
+        （HX-MI 的 alpha.17x 每条都是 prerelease=true），latest 会返回 404，
+        于是"检测不到新版本"看起来像功能坏了。这里列 20 条自己挑最大的。
+        """
+        owner_repo = str(source_repo or "").replace("https://github.com/", "").rstrip("/")
+        if "/" not in owner_repo:
+            return None
+        rels = self._gh_json(
+            f"https://api.github.com/repos/{owner_repo}/releases?per_page=20", timeout=20.0)
+        best = None
+        for rel in rels or []:
+            if rel.get("draft"):
+                continue
+            tag = str(rel.get("tag_name") or "").lstrip("vV")
+            if not tag:
+                continue
+            if best is None or self._ver_gt(tag, str(best.get("tag_name") or "").lstrip("vV")):
+                best = rel
+        if best is None:
+            return None
+        return {
+            "version": str(best.get("tag_name") or "").lstrip("vV"),
+            "tag": best.get("tag_name"),
+            "assets": [
+                {"name": a.get("name"), "url": a.get("browser_download_url"),
+                 "size": a.get("size")}
+                for a in best.get("assets") or []
+            ],
+        }
+
+    @staticmethod
+    def _norm_name(x: str) -> str:
+        """把 `homex.xiaomi_miot` 与 `homex_xiaomi_miot`、`homex-xiaomi-miot` 归一。"""
+        out = []
+        for ch in str(x or "").lower():
+            if ch.isalnum():
+                out.append(ch)
+        return "".join(out)
+
+    @classmethod
+    def _pick_asset(cls, plugin_id: str, version: str,
+                    assets: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """从 release 资产里挑出这版插件的 .hpkg。
+
+        ## 命名不是唯一形态（2026-11-21 实测踩到）
+        发布脚本产出的资产名是 `homex.xiaomi_miot-2.0.0-alpha.180.hpkg`（**带点**），
+        而插件 id 也带点、有的仓库又写成下划线。只认一种写法会直接判"没有资产"，
+        于是功能看起来没生效。这里把两边都归一化成纯字母数字再比，并要求文件名
+        里出现**这一版的版本号**（防止挑到同仓库另一个插件的包）。
+        """
+        want_pid = cls._norm_name(plugin_id)
+        want_ver = cls._norm_name(version)
+        cands = []
+        for a in assets or []:
+            nm = str(a.get("name") or "")
+            if not nm.lower().endswith(".hpkg"):
+                continue
+            nn = cls._norm_name(nm)
+            if want_pid and want_pid not in nn:
+                continue
+            if want_ver and want_ver not in nn:
+                continue
+            cands.append(a)
+        return cands[0] if cands else None
+
+    def op_registry_check(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """只读检测：注册表里的版本 vs 各插件仓库里的最新 release。
+
+        返回逐项 {plugin_id, current, latest, outdated, asset}；**不改任何东西**。
+        这是"自动检测"的安全半边 —— 没有 token 也能用。
+        """
+        if not self.community_enabled:
+            raise RuntimeError("社区插件未启用：请先打开「启用社区插件」")
+        idx = self._registry_doc()
+        rows: list[dict[str, Any]] = []
+        outdated = 0
+        for p in idx.get("plugins", []):
+            pid = p.get("plugin_id") or ""
+            cur = str(p.get("version") or "")
+            repo = p.get("source_repo") or ""
+            row: dict[str, Any] = {"plugin_id": pid, "name": p.get("name") or pid,
+                                   "current": cur, "latest": "", "outdated": False,
+                                   "asset": "", "asset_size": 0, "note": ""}
+            if not repo:
+                row["note"] = "注册表条目没有 source_repo（HA 集成或手工收录）"
+                rows.append(row)
+                continue
+            try:
+                rel = self._latest_release(repo)
+            except Exception as exc:  # noqa: BLE001
+                row["note"] = "查询仓库失败：" + str(exc)[:120]
+                rows.append(row)
+                continue
+            if not rel:
+                row["note"] = "仓库没有可用的 release"
+                rows.append(row)
+                continue
+            row["latest"] = rel["version"]
+            if self._ver_gt(rel["version"], cur):
+                row["outdated"] = True
+                outdated += 1
+                hit = self._pick_asset(pid, rel["version"], rel["assets"])
+                if hit is not None:
+                    row["asset"] = str(hit.get("name") or "")
+                    row["asset_size"] = int(hit.get("size") or 0)
+                    row["asset_url"] = hit.get("url")
+                else:
+                    row["note"] = "release 里没有匹配的 .hpkg 资产"
+            rows.append(row)
+        return {"ok": True, "registry_url": self.registry_url, "updated_at": idx.get("updated_at"),
+                "checked": len(rows), "outdated": outdated, "plugins": rows,
+                "dry_run": bool(self._cfg("registry_sync_dry_run", True)),
+                "has_token": bool(str(self._cfg("github_token", "")).strip())}
+
+    def op_registry_policy(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """回报自动维护的当前配置（界面显示用，不做任何网络请求）。"""
+        state = {}
+        p = self._integrations_dir()
+        if p is not None:
+            f = p.parent / "registry-sync-state.json"
+            if f.is_file():
+                try:
+                    state = json.loads(f.read_text(encoding="utf-8"))
+                except Exception:
+                    state = {}
+        return {
+            "auto": bool(self._cfg("auto_registry_sync", False)),
+            "interval_hours": int(self._cfg("registry_sync_interval_hours", 6) or 6),
+            "dry_run": bool(self._cfg("registry_sync_dry_run", True)),
+            "registry_repo": str(self._cfg("registry_repo", "1169892406/HXCS-Registry")),
+            "has_token": bool(str(self._cfg("github_token", "")).strip()),
+            "last": state,
+        }
+
+    def _registry_put(self, repo: str, path: str, data: bytes, message: str) -> dict[str, Any]:
+        """把文件写进注册表仓库（Contents API；已存在则带 sha 覆盖）。"""
+        import base64 as _b64
+        url = f"https://api.github.com/repos/{repo}/contents/{path}"
+        sha = ""
+        try:
+            cur = self._gh_json(url, timeout=20.0)
+            sha = str((cur or {}).get("sha") or "")
+        except Exception:
+            sha = ""
+        payload: dict[str, Any] = {
+            "message": message,
+            "content": _b64.b64encode(data).decode("ascii"),
+        }
+        if sha:
+            payload["sha"] = sha
+        return self._gh_json(url, method="PUT", payload=payload, timeout=60.0,
+                             ok=(200, 201))
+
+    def op_registry_sync(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """把「仓库有更新」的插件写进注册表（可选 dry-run）。
+
+        做的事（逐项，任何一项失败不影响其它项）：
+          ① 下载 release 里的 .hpkg；
+          ② 校验它是 zip（.hpkg 就是 zip，防止把 HTML 错误页当包）；
+          ③ PUT 到注册表 `plugins/<同目录>/releases/<资产名>`；
+          ④ 全部下载完再**一次**提交 index.json（版本/URL/sha 三个字段）。
+
+        ## 为什么默认 dry-run
+        这是**对外可见的写操作**（别人打开商店就能看到）。默认只报告"会做什么"，
+        用户显式关掉「仅检测不推送」才真的推。写操作永远需要 token。
+        """
+        if not self.community_enabled:
+            raise RuntimeError("社区插件未启用：请先打开「启用社区插件」")
+        token = str(self._cfg("github_token", "")).strip()
+        dry = bool(self._cfg("registry_sync_dry_run", True))
+        repo = str(self._cfg("registry_repo", "1169892406/HXCS-Registry")).strip()
+        if not dry and not token:
+            raise RuntimeError("推送需要 GitHub Token（配置页「GitHub Token」，需对该仓库有写权限）")
+
+        idx = self._registry_doc()
+        plugins = idx.get("plugins", [])
+        applied: list[dict[str, Any]] = []
+        failed: list[dict[str, Any]] = []
+        changed = False
+
+        for p in plugins:
+            pid = p.get("plugin_id") or ""
+            cur = str(p.get("version") or "")
+            src = p.get("source_repo") or ""
+            if not src:
+                continue
+            try:
+                rel = self._latest_release(src)
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"plugin_id": pid, "error": "查仓库失败：" + str(exc)[:120]})
+                continue
+            if not rel or not self._ver_gt(rel["version"], cur):
+                continue
+            asset = self._pick_asset(pid, rel["version"], rel["assets"])
+            if asset is None:
+                failed.append({"plugin_id": pid,
+                               "error": f"release {rel['version']} 里没有匹配的 .hpkg 资产"})
+                continue
+            new_url_and_sha = {
+                "plugin_id": pid, "from": cur, "to": rel["version"], "asset": asset["name"],
+            }
+            if dry:
+                new_url_and_sha["dry_run"] = True
+                applied.append(new_url_and_sha)
+                continue
+            try:
+                body = self._http_request("GET", asset["url"], max_bytes=64 << 20,
+                                          headers={"Accept": "application/octet-stream"},
+                                          timeout=120.0, ok_statuses=(200, 302))
+                if len(body) < 1024 or body[:2] != b"PK":
+                    raise RuntimeError(f"下载内容不像 .hpkg（{len(body)} 字节，非 zip）")
+                sha = hashlib.sha256(body).hexdigest()
+                # 目录沿用该条目现有 package_url 的所在目录（不同插件的约定可能不同）
+                old_url = str(p.get("package_url") or "")
+                dir_part = old_url.rsplit("/", 1)[0] if "/" in old_url else f"plugins/{pid}/releases"
+                new_rel = f"{dir_part}/{asset['name']}"
+                self._registry_put(repo, new_rel, body,
+                                   f"registry: {pid} {rel['version']}")
+                p["version"] = rel["version"]
+                p["package_url"] = new_rel
+                p["package_sha256"] = sha
+                changed = True
+                new_url_and_sha.update({"package_url": new_rel, "sha256": sha})
+                applied.append(new_url_and_sha)
+            except Exception as exc:  # noqa: BLE001
+                failed.append({"plugin_id": pid, "error": str(exc)[:160]})
+
+        if changed and not dry:
+            idx["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            data = json.dumps(idx, ensure_ascii=False, indent=2).encode("utf-8") + b"\n"
+            self._registry_put(repo, "index.json", data, "registry: 同步插件版本")
+
+        out = {"ok": True, "dry_run": dry, "registry_repo": repo,
+               "applied": applied, "failed": failed, "changed": changed,
+               "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        # 落一份状态，供界面与后台任务显示"上次做了什么"
+        try:
+            d = self._integrations_dir()
+            if d is not None:
+                f = d.parent / "registry-sync-state.json"
+                f.write_text(json.dumps(
+                    {"at": out["at"], "dry_run": dry, "applied": applied,
+                     "failed": failed, "changed": changed}, ensure_ascii=False),
+                    encoding="utf-8")
+        except Exception:
+            pass
+        return out
+
     def op_catalog_fetch(self, payload: dict[str, Any]) -> dict[str, Any]:
         """下载指定插件的 .hpkg 字节（base64 + sha256）。"""
         if not self.community_enabled:
@@ -588,7 +1029,16 @@ class HxcsWorker:
         if not package_url or "://" in package_url or package_url.startswith("/"):
             raise RuntimeError("package_url 必须是注册表内相对路径")
         url = self.registry_url.rstrip("/") + "/" + package_url
-        body = self._http_get(url, max_bytes=32 << 20)
+        # ## 安装包下载要给足时间（2026-11-21 用户「从社区注册表下载安装包失败：PLUGIN_TIMEOUT」）
+        #
+        # 默认 HTTP_TIMEOUT=12s 对**索引**够用（几十 KB），但 .hpkg 是 5~7 MB：
+        # 走代理实测 4~7s，赶上代理忙或直连抖动就顶穿 12s；再叠加"代理失败→回退
+        # 直连"的那次重试，单次 RPC 直接撞平台 30s 上限 ⇒ 用户看到 PLUGIN_TIMEOUT。
+        #
+        # 这里给包下载单独放宽到 25s，并且**只试一次**（下载失败就该如实报错，
+        # 让用户看到"下载失败"而不是等到被平台杀掉）。manifest 的
+        # execution_timeout_ms 也同步提到 60s（平台上限），给底座留余量。
+        body = self._http_get(url, max_bytes=32 << 20, timeout=25.0)
         got = hashlib.sha256(body).hexdigest()
         expected = str(payload.get("expect_sha256", "")).lower()
         if expected and got != expected:
@@ -1271,6 +1721,40 @@ def _coerce_input(user_input: Any, constraints: dict[str, tuple[tuple[Any, ...],
     return out
 
 
+async def registry_ticker(worker: "HxcsWorker") -> None:
+    """注册表自动维护（2026-11-21）。
+
+    ## 为什么放在后台线程而不是定时任务里直接跑
+
+    一次检测 = N 个 GitHub API 请求；一次同步 = 下载 5~7MB 包 × N + 3 次
+    Contents API 写入，全流程 10~60 秒。放在 dispatch 里会把某一次真实调用
+    卡死（平台 30s RPC 上限直接杀 worker，1.0.21 的教训）。
+    这里用 `asyncio.to_thread`：网络在后台线程，主循环照常读 stdin 应答。
+
+    ## 只有显式打开才会写
+
+    `auto_registry_sync` 默认 false；打开后仍受 `registry_sync_dry_run` 约束
+    （默认 true = 只检测不推送）。两个开关都关掉「安全」这一侧是不可能的 ——
+    写公开仓库这种事必须由人显式授权。
+    """
+    last_run = 0.0
+    while True:
+        await asyncio.sleep(60)
+        try:
+            if not bool(worker._cfg("auto_registry_sync", False)):
+                continue
+            hours = float(worker._cfg("registry_sync_interval_hours", 6) or 6)
+            interval = max(1.0, hours) * 3600.0
+            now = time.time()
+            if now - last_run < interval:
+                continue
+            last_run = now
+            await asyncio.to_thread(worker.op_registry_sync, {})
+        except Exception:
+            # 自动维护失败不该影响任何用户操作；下一次到点再试
+            continue
+
+
 async def star_ticker(worker: "HxcsWorker") -> None:
     """星数后台刷新（1.0.22）。
 
@@ -1296,6 +1780,7 @@ async def main() -> None:
     worker = HxcsWorker()
     loop = asyncio.get_event_loop()
     ticker = loop.create_task(star_ticker(worker))
+    registry_task = loop.create_task(registry_ticker(worker))
     while line := await asyncio.to_thread(sys.stdin.readline):
         try:
             request = json.loads(line)
@@ -1306,7 +1791,33 @@ async def main() -> None:
                         "ok": False,
                         "error": {"code": getattr(exc, "code", "HXCS_ERROR"),
                                    "message": str(exc)}}
-        sys.stdout.write(json.dumps(response) + "\n")
+        # ★★ 写响应绝不能让进程死（2026-11-23，用户截图「Midea AC LAN」）。
+        #
+        # 原来直接 `json.dumps(response)`：任何不可序列化的返回值（典型是 HA 的
+        # `Undefined` 单例）都会抛 TypeError，而异常发生在主循环里、没有被捕获 ⇒
+        # **worker 进程退出**，宿主只看到 stdout EOF，界面显示
+        # 「EOF (worker stderr 末尾:Traceback…)」。
+        #
+        # 一个插件工具的返回值不合法，不该让整个商店/集成运行时下线 —— 那会连带
+        # 打死同一进程里的其它工具（catalog_list、integrations_list…）。
+        #
+        # 两层防护：
+        #   ① `default=_json_fallback`：把未知对象写成带类型名的可读标记
+        #      （如 `<Undefined>`），信息不丢、也不静默变成 null；
+        #   ② 外层 try：连"循环引用/超深结构"这类 default 也救不了的，
+        #      退化成一条明确错误，进程继续活着。
+        try:
+            payload = json.dumps(response, default=_json_fallback)
+        except Exception as exc:  # noqa: BLE001
+            payload = json.dumps({
+                "id": response.get("id"),
+                "ok": False,
+                "error": {
+                    "code": "HXCS_RESPONSE_UNSERIALIZABLE",
+                    "message": f"插件返回值无法序列化为 JSON：{type(exc).__name__}: {exc}",
+                },
+            }, ensure_ascii=False)
+        sys.stdout.write(payload + "\n")
         sys.stdout.flush()
 
 

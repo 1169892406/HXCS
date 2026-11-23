@@ -3,7 +3,7 @@
   "api_version": "2",
   "plugin_id": "homex.hxcs",
   "name": "HXCS 社区商店",
-  "version": "1.0.23",
+  "version": "1.1.5",
   "type": "service_integration",
   "runtime": "python",
   "publisher": {
@@ -41,7 +41,11 @@
         "type": "string",
         "format": "uri",
         "default": "https://raw.githubusercontent.com/1169892406/HXCS-Registry/main",
-        "title": "注册表地址"
+        "title": "注册表地址",
+        "x-legacy-defaults": [
+          "https://raw.githubusercontent.com/1169892406/HXCS/main",
+          "https://raw.githubusercontent.com/1169892406/HXCS/master"
+        ]
       },
       "proxy_url": {
         "type": "string",
@@ -57,12 +61,44 @@
         "default": [],
         "description": "HA 集成出站时允许访问的域名（逗号分隔）。留空 = 一律拒绝（fail-closed）。",
         "title": "出站白名单"
+      },
+      "registry_repo": {
+        "type": "string",
+        "default": "1169892406/HXCS-Registry",
+        "title": "注册表仓库",
+        "description": "自动更新写回的目标仓库（owner/repo）。需与「GitHub Token」的写权限一致。"
+      },
+      "github_token": {
+        "type": "string",
+        "format": "password",
+        "default": "",
+        "title": "GitHub Token",
+        "description": "可选。仅用于提高 API 速率上限，以及「自动更新注册表」的写权限（需 repo 写权限）。不填则只能检测、不能推送。"
+      },
+      "auto_registry_sync": {
+        "type": "boolean",
+        "default": false,
+        "title": "自动更新注册表",
+        "description": "打开后按「检测间隔」定时检查各插件仓库的新版本，并按「仅检测不推送」的设定决定是否真的写回注册表。"
+      },
+      "registry_sync_interval_hours": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 168,
+        "default": 6,
+        "title": "检测间隔（小时）"
+      },
+      "registry_sync_dry_run": {
+        "type": "boolean",
+        "default": true,
+        "title": "仅检测不推送",
+        "description": "默认打开：只报告「仓库有哪些新版本」，不写注册表。关掉后才会真的下载包并提交 index.json（写公开仓库，请确认后再关）。"
       }
     }
   },
   "limits": {
     "max_memory_mb": 256,
-    "execution_timeout_ms": 30000
+    "execution_timeout_ms": 60000
   },
   "signature": {
     "algorithm": "ed25519",
@@ -168,6 +204,18 @@
         "risk": "low",
         "description": "探测注册表可达性（走插件侧代理/直连回退），返回可分类结论",
         "title": "获取插件"
+      },
+      {
+        "name": "registry_check",
+        "risk": "low"
+      },
+      {
+        "name": "registry_sync",
+        "risk": "medium"
+      },
+      {
+        "name": "registry_policy",
+        "risk": "low"
       }
     ],
     "views": [
@@ -201,5 +249,19 @@
       }
     ]
   },
-  "changelog": "星数刷新改为真正的后台任务：1.0.21 的惰性 tick 在冷缓存时实测仍把 catalog_list 拖到 29.6 秒（贴着平台 30 秒上限）。现在刷新在 asyncio 后台线程跑（只做网络与内存写入，不碰 stdout 管道），dispatch 内零网络刷新；catalog_list 解析索引时顺手把 repos 映射喂给后台（省掉一次无预算上限的重复拉取），单仓超时 3s→2s、总预算 6s→4s。"
+  "changelog": "星数刷新改为真正的后台任务：1.0.21 的惰性 tick 在冷缓存时实测仍把 catalog_list 拖到 29.6 秒（贴着平台 30 秒上限）。现在刷新在 asyncio 后台线程跑（只做网络与内存写入，不碰 stdout 管道），dispatch 内零网络刷新；catalog_list 解析索引时顺手把 repos 映射喂给后台（省掉一次无预算上限的重复拉取），单仓超时 3s→2s、总预算 6s→4s。",
+  "resources": {
+    "http": {
+      "timeout_ms": 20000,
+      "max_redirects": 3,
+      "max_response_bytes": 67108864,
+      "allowed_hosts": [
+        "raw.githubusercontent.com",
+        "api.github.com",
+        "objects.githubusercontent.com",
+        "codeload.github.com"
+      ],
+      "proxy": "env"
+    }
+  }
 }

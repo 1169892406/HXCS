@@ -61,7 +61,28 @@ body {
 
 /* 内容最大宽度：与平台的 .pcx（1080px 居中）同构。页面留白节奏用 --sp-6=32px。 */
 .page { padding: 0 var(--px, 20px); }
-.wrap { max-width: 1080px; margin: 0 auto; padding-bottom: 12px; }
+/*
+ * 2026-11-23（用户「所有上下页面以及右侧滑动自适应，统一 UI 风格」）：
+ *
+ * 原来写死 `max-width: 1080px; margin: 0 auto` —— 宽屏下整页缩在中间一条、
+ * 右侧一片空白，与平台其它页面（`.page > *` 的 width:100%/max-width:1920px）
+ * 不一致。改为撑满可用宽度，超宽屏由**平台**那一层统一约束。
+ *
+ * 纵向滚动仍全部归平台页（`scrollbar:'host'`），这里不造内层滚动容器；
+ * 表格等需要横向滚的区域保持自己的 overflow-x，不砍功能。
+ */
+/*
+ * 间距由平台 SDK 的 applyAdaptive 统一注入（2026-11-23 用户：
+ * 「在 SDK 中写死统一要求……所有插件统一标准」）。
+ * 这里**不再写 padding / max-width**：原来只写了 padding-bottom，左右是 0，
+ * 于是本页内容贴左边缘、右侧一大片空白，与 HX-MI（左右 24px）、官方页（16px）
+ * 三者互不相同。标准值只有一处：sdk/js/hx-plugin-ui.js 的 PAGE_PAD。
+ */
+.wrap {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0;
+}
 
 /* ------------------------------------------------------------------ 页头 */
 
@@ -325,4 +346,14 @@ code {
   color: #55657a;
   padding: 8px 14px;
   border-top: 1px solid rgba(17, 24, 39, 0.06);
+}
+
+/* ---- 注册表自动维护（2026-11-21）---------------------------------------
+   结果列表用等宽字体逐行打印：插件名 + 版本迁移 + 状态，一眼能扫。
+   两个输入并排（仓库 / Token），窄屏自动换行（.row2 已有 flex-wrap）。 */
+#reg-result { margin-top: 10px; }
+#reg-result .mono { font-size: 12px; line-height: 1.75; }
+#in-interval { text-align: right; }
+@media (max-width: 640px) {
+  .row2 .input { flex: 1 1 100%; }
 }

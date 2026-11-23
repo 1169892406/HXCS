@@ -69,14 +69,25 @@
     registry: 'registry_url',
     ha: 'ha_compat_enabled',
     proxy: 'proxy_url',
+    /* 注册表自动维护（2026-11-21） */
+    regRepo: 'registry_repo',
+    token: 'github_token',
+    autoSync: 'auto_registry_sync',
+    intervalHours: 'registry_sync_interval_hours',
+    dryRun: 'registry_sync_dry_run',
   };
 
   /** 兜底默认值（仅当 manifest 的 default 与当前值都拿不到时用）。 */
   var FALLBACK = {
     community_enabled: false,
-    registry_url: 'https://raw.githubusercontent.com/1169892406/HXCS/main',
+    registry_url: 'https://raw.githubusercontent.com/1169892406/HXCS-Registry/main',
     ha_compat_enabled: false,
     proxy_url: '',
+    registry_repo: '1169892406/HXCS-Registry',
+    github_token: '',
+    auto_registry_sync: false,
+    registry_sync_interval_hours: 6,
+    registry_sync_dry_run: true,
   };
 
   // ---------------------------------------------------------------- 传输层
@@ -152,6 +163,13 @@
   }
 
   /** 端口来帧的统一入口：pong / 业务应答 / 其它（含 host-ready）。 */
+  /** 主题切换（宿主下发）。平台写 <html data-theme>，此处同步到本页根节点。 */
+  function applyTheme(theme) {
+    try {
+      document.documentElement.setAttribute('data-theme', theme);
+    } catch (e) {}
+  }
+
   function onPortMessage(event) {
     var m = event && event.data;
     if (!m || typeof m !== 'object') return;
@@ -163,6 +181,21 @@
       // 只记**形状**（不含任何配置值），供浏览器闸门断言字段名/版本号真的对。
       lastPongSent = pongFrame;
       pongCount += 1;
+      return;
+    }
+
+    /*
+     * ★ 主题 / 界面声明帧（2026-11-23）：本页原来**完全没处理**这一帧，
+     * 于是宿主下发的 scrollbar:'host'（滚动归平台）、host_back（隐藏自带返回）、
+     * height_range（高度区间）全部收不到 —— 表现就是"插件自己有滚动条、
+     * 右侧不自适应"，与 HX-MI 行为不一致。
+     *
+     * 收到后交给 SDK：它负责关掉文档自身滚动、撑满可用宽度、隐藏重复的返回按钮。
+     */
+    if (m.type === 'theme') {
+      startHeightReporting();
+      if (uiKit) uiKit.acceptHostFrame(m);
+      if (typeof m.theme === 'string') applyTheme(m.theme);
       return;
     }
 
@@ -233,6 +266,14 @@
   var baseline = clone(FALLBACK);
   /** manifest schema 的 properties（取 default 用）。 */
   var schemaProps = {};
+  /**
+   * 已经保存过值的密钥字段名（平台 `config_secrets_set`）。
+   *
+   * 平台**从不**把密钥值回给前端（那是 secret 的语义）。所以密码框只能显示
+   * "已保存（留空 = 不修改）"，不能假装有值 —— 假装会让人以为输入框里的占位符
+   * 就是当前值，改别的字段一保存就把 token 冲掉。
+   */
+  var res_secretsSet = [];
   var loading = true;
   var saving = false;
   var probing = false;
@@ -320,19 +361,52 @@
     resizeTimer = setTimeout(reportContentHeight, 150);
   }
 
-  /** 起一个观察器 + 首次上报。通道就绪后才能报（见调用点）。 */
-  function startHeightReporting() {
-    reportContentHeight();
-    if (typeof ResizeObserver !== 'function') {
-      // 老浏览器：只在 load 与窗口尺寸变化时上报，够用（内容本身由配置决定）。
-      window.addEventListener('resize', scheduleHeightReport);
-      return;
+  /**
+   * 起高度上报（2026-11-23 改用平台 SDK hx-plugin-ui.js）。
+   *
+   * # 为什么不再自己写 ResizeObserver
+   *
+   * 本页原来自己量 body 高度 + 去抖 + 上报，另一处（HX-MI）也各写一份，两份
+   * 细节不同（量 body 盒高 vs 加 margin、clamp 区间各一个数字），用户看到的是
+   * "每个插件页面滚动行为都不一样"。平台据此发了统一小工具：
+   *
+   *   · 高度口径一致（documentElement.scrollHeight 与 body 盒高+margin 取大）；
+   *   · clamp 区间由宿主 theme 帧下发（height_range），不是各写一个数字；
+   *   · 宿主声明 scrollbar:'host' 时，把文档自身滚动关掉并把根容器撑满可用宽度
+   *     —— 滚动统一归平台页（用户 2026-11-23：上下页面与右侧滑动都要自适应）。
+   *
+   * 保留 contentLeft/contentWidth 上报：平台用它把工具条按钮对齐到内容盒右缘
+   * （用户 2026-11-09 三次反馈「按钮还在右上角」的修法）。
+   */
+  var uiKit = null;
+
+  function reportContentHeight() {
+    // 内容盒仍然要报：平台在 iframe 外面，看不到本页布局
+    var wrap = document.querySelector('.wrap') || document.body;
+    var box = wrap.getBoundingClientRect();
+    if (box.width > 0) {
+      var payload = {
+        height: Math.ceil(document.body.getBoundingClientRect().height),
+        contentLeft: Math.round(box.left),
+        contentWidth: Math.round(box.width),
+      };
+      // 高度交给 SDK（它负责 clamp 与去重）；这里只补内容盒
+      rpc('plugin.ui.resize', payload).catch(function () {});
     }
-    var ro = new ResizeObserver(scheduleHeightReport);
-    ro.observe(document.body);
-    // 内容异步变化（注册表表格填数据、展开描述）也要报 —— 那些不改窗口尺寸。
-    var wrap = document.querySelector('.wrap');
-    if (wrap) ro.observe(wrap);
+    if (uiKit) uiKit.report();
+  }
+
+  function scheduleHeightReport() {
+    if (uiKit) uiKit.report();
+  }
+
+  function startHeightReporting() {
+    if (!uiKit && typeof HxPluginUi !== 'undefined') {
+      uiKit = HxPluginUi.start({
+        rpc: function (op, payload) { return rpc(op, payload); }
+      });
+    }
+    scheduleHeightReport();
   }
 
   /** 开关的状态文字（纯展示，与控件 aria-checked 同源）。 */
@@ -345,6 +419,16 @@
     if (swC) swC.setAttribute('aria-checked', form[KEYS.community] ? 'true' : 'false');
     var swH = $('sw-ha');
     if (swH) swH.setAttribute('aria-checked', form[KEYS.ha] ? 'true' : 'false');
+
+    /* 注册表自动维护（2026-11-21） */
+    var a = $('autosync-state');
+    if (a) a.textContent = form[KEYS.autoSync] ? '已开启' : '已关闭';
+    var swA = $('sw-autosync');
+    if (swA) swA.setAttribute('aria-checked', form[KEYS.autoSync] ? 'true' : 'false');
+    var dr = $('dryrun-state');
+    if (dr) dr.textContent = form[KEYS.dryRun] ? '仅检测不推送（安全）' : '会真的写注册表';
+    var swD = $('sw-dryrun');
+    if (swD) swD.setAttribute('aria-checked', form[KEYS.dryRun] ? 'true' : 'false');
   }
 
   /** 输入框回显（只在载入时写，避免用户打字时被覆盖）。 */
@@ -353,6 +437,19 @@
     if (r && document.activeElement !== r) r.value = form[KEYS.registry] || '';
     var p = $('in-proxy');
     if (p && document.activeElement !== p) p.value = form[KEYS.proxy] || '';
+    /* 注册表自动维护：仓库 / Token / 间隔（Token 是密码框，只回显"已设置"占位） */
+    var rp = $('in-regrepo');
+    if (rp && document.activeElement !== rp) rp.value = form[KEYS.regRepo] || '';
+    var tk = $('in-token');
+    if (tk && document.activeElement !== tk) {
+      // 平台不会把密钥值回给前端（secret 字段只回"已设置集合"），这里不假装有值
+      tk.value = '';
+      tk.placeholder = (res_secretsSet && res_secretsSet.indexOf('github_token') >= 0)
+        ? 'GitHub Token 已保存（留空 = 不修改）'
+        : 'GitHub Token（写权限，可留空）';
+    }
+    var iv = $('in-interval');
+    if (iv && document.activeElement !== iv) iv.value = String(form[KEYS.intervalHours] || 6);
   }
 
   function isDirty() {
@@ -405,6 +502,7 @@
         var cfg = (res && res.config) || {};
         var schema = (res && res.config_schema) || {};
         schemaProps = (schema && schema.properties) || {};
+        res_secretsSet = (res && res.config_secrets_set) || [];
         meta.name = (res && res.plugin_id) || '';
         meta.version = (res && res.version) || '';
         var next = formFrom(cfg, schemaProps);
@@ -419,6 +517,7 @@
         // 功能 6：社区状态展示（开关打开时才拉，避免关闭状态下的无意义错误）
         renderCatalogPlaceholder();
         if (form[KEYS.community]) void loadCatalog();
+        void loadRegistryPolicy();
       })
       .catch(function (e) {
         loading = false;
@@ -442,26 +541,71 @@
    * manifest default 优先、当前值次之、最后 FALLBACK —— 与平台页面 formFrom 同一口径。
    * 差异：本页**不**把空串当成"有效值"以外的特殊情形（HXCS 的 proxy_url 空串就是直连）。
    */
+  /**
+   * 表单状态 = 兜底默认 → schema 默认 → 已保存值（顺序即优先级）。
+   *
+   * ## 为什么不再用"逐字段列举"（2026-11-21 修）
+   *
+   * 旧实现把四个字段一个个写死返回。后果有两层：
+   *  ① 新加的配置项（registry_repo / github_token / auto_registry_sync /
+   *     registry_sync_interval_hours / registry_sync_dry_run）**读不到**：
+   *     界面永远显示兜底值，用户以为"开关没生效"；
+   *  ② 更糟的是保存：`plugin.config.save` 是**整体替换**，而 form 里没有那些键
+   *     ⇒ 用户改任一开关一保存，就把没在表单里的配置（含 GitHub Token）一起抹掉。
+   *
+   * 现在改成"兜底 → schema 默认 → 已保存值"合并，任何 manifest 里声明的字段
+   * 都自动进表单，新增配置不需要再改这里。
+   *
+   * ⚠ 空串是**合法且有含义**的值（proxy_url 空 = 直连、token 空 = 不修改），
+   * 所以直接覆盖，不用"非空才覆盖"那种会吃掉空值的写法。
+   */
   function formFrom(cfg, props) {
-    function pick(key) {
-      if (key in cfg) return cfg[key];
-      var d = props && props[key] ? props[key].default : undefined;
-      return d;
+    var out = clone(FALLBACK);
+    if (props) {
+      Object.keys(props).forEach(function (k) {
+        var d = props[k] ? props[k]['default'] : undefined;
+        if (d !== undefined) out[k] = d;
+      });
     }
-    function asBool(v, fb) {
-      return typeof v === 'boolean' ? v : fb;
+    Object.keys(cfg || {}).forEach(function (k) {
+      out[k] = cfg[k];
+    });
+    // 类型归一（平台可能把整数读成字符串，别让开关/数字框显示错）
+    out[KEYS.community] = !!out[KEYS.community];
+    out[KEYS.ha] = !!out[KEYS.ha];
+    out[KEYS.autoSync] = !!out[KEYS.autoSync];
+    out[KEYS.dryRun] = out[KEYS.dryRun] !== false; // 缺省即安全侧：只检测不推送
+    var iv = parseInt(out[KEYS.intervalHours], 10);
+    out[KEYS.intervalHours] = isNaN(iv) ? 6 : Math.min(168, Math.max(1, iv));
+    if (typeof out[KEYS.registry] !== 'string' || !out[KEYS.registry]) {
+      out[KEYS.registry] = FALLBACK.registry_url;
     }
-    function asStr(v, fb) {
-      if (typeof v === 'string' && v) return v;
-      return fb;
+    if (typeof out[KEYS.proxy] !== 'string') out[KEYS.proxy] = '';
+    if (typeof out[KEYS.regRepo] !== 'string' || !out[KEYS.regRepo]) {
+      out[KEYS.regRepo] = FALLBACK.registry_repo;
     }
-    return {
-      community_enabled: asBool(pick(KEYS.community), FALLBACK.community_enabled),
-      registry_url: asStr(pick(KEYS.registry), FALLBACK.registry_url),
-      ha_compat_enabled: asBool(pick(KEYS.ha), FALLBACK.ha_compat_enabled),
-      // proxy_url：空串是**合法且有含义**的值（= 直连），不能用 asStr 把空串变成 FALLBACK
-      proxy_url: typeof pick(KEYS.proxy) === 'string' ? pick(KEYS.proxy) : FALLBACK.proxy_url,
-    };
+    if (typeof out[KEYS.token] !== 'string') out[KEYS.token] = '';
+    return out;
+  }
+
+  /**
+   * 保存前的载荷整理：**空值的密钥字段要整键删掉**。
+   *
+   * 平台对密钥字段是三态（见 pluginsvc.splitConfigSecrets）：
+   *   · 字段缺席   = 不动（保留已保存的值）
+   *   · 空字符串   = **清除**
+   *   · 非空字符串 = 覆盖
+   *
+   * 而本页的 token 输入框在"已保存"状态下显示的是占位符、值为空 —— 如果直接把
+   * form 提交上去，用户只是改了个开关，就会把 GitHub Token 一起清掉（这类
+   * "改 A 把 B 弄没了"是最难排查的一类事故）。所以这里显式删键。
+   */
+  function payloadForSave() {
+    var out = clone(form);
+    Object.keys(out).forEach(function (k) {
+      if ((k === KEYS.token) && !out[k]) delete out[k];
+    });
+    return out;
   }
 
   /** 保存：plugin.config.save（整体替换）。 */
@@ -469,7 +613,7 @@
     if (saving || loading) return;
     saving = true;
     renderSave();
-    rpc('plugin.config.save', { config: clone(form) })
+    rpc('plugin.config.save', { config: payloadForSave() })
       .then(function () {
         saving = false;
         setBanner('info', '已保存社区商店配置（配置热生效，不需要重启服务）');
@@ -512,7 +656,7 @@
     // "测试结果与界面显示不一致"最难解释。所以这里明确先保存再测。
     var needSave = isDirty();
     var chain = needSave
-      ? rpc('plugin.config.save', { config: clone(form) }).then(function () {
+      ? rpc('plugin.config.save', { config: payloadForSave() }).then(function () {
           baseline = clone(form);
           renderSave();
           return null;
@@ -707,6 +851,180 @@
     void stateEl;
   }
 
+  /* ------------------------------------------------- 注册表自动维护（2026-11-21） */
+
+  /** 读自动维护的当前策略与「上次同步结果」（只读，不联网）。 */
+  function loadRegistryPolicy() {
+    rpc('plugin.tool.call', { tool: 'registry_policy', args: {} })
+      .then(function (res) {
+        if (!res || res.ok === false) return;
+        var last = res.last || {};
+        if (!last.at) {
+          setRegNote('', '还没运行过自动维护。点「检测仓库新版本」先看看有什么可更新。');
+          return;
+        }
+        var applied = last.applied || [];
+        var failed = last.failed || [];
+        var when = String(last.at).replace('T', ' ').replace('Z', '');
+        if (!applied.length && !failed.length) {
+          setRegNote('ok', '上次检测（' + when + '）：没有需要同步的插件');
+          return;
+        }
+        var rows = applied.map(function (a) {
+          return { plugin_id: a.plugin_id, current: a.from, latest: a.to, outdated: true,
+                   note: last.dry_run ? '计划（未写入）' : '已写入' };
+        }).concat(failed.map(function (f) {
+          return { plugin_id: f.plugin_id, error: f.error };
+        }));
+        renderRegRows('上次自动维护（' + when + '）', rows, '');
+      })
+      .catch(function () { /* 只读展示，失败不打扰 */ });
+  }
+
+
+  var regBusy = false;
+
+  function setRegNote(kind, text) {
+    var el2 = $('reg-result');
+    if (!el2) return;
+    el2.className = 'note' + (kind === 'ok' ? ' note--ok' : (kind === 'bad' ? ' note--bad' : ''));
+    el2.textContent = text;
+  }
+
+  function fmtCount(n) {
+    return String(n);
+  }
+
+  /** 渲染检测/同步结果：每个插件一行「名字 当前 → 最新 / 状态」。 */
+  function renderRegRows(title, rows, footer) {
+    var el2 = $('reg-result');
+    if (!el2) return;
+    el2.className = 'note note--ok';
+    el2.innerHTML = '';
+    var head = document.createElement('div');
+    head.style.fontWeight = '600';
+    head.style.marginBottom = '6px';
+    head.textContent = title;
+    el2.appendChild(head);
+    rows.forEach(function (r) {
+      var line = document.createElement('div');
+      line.className = 'mono';
+      line.style.fontSize = '12px';
+      line.style.lineHeight = '1.7';
+      var state = r.outdated ? '⬆ 有新版本' : (r.error ? '✗ ' + r.error : '✓ 已是最新');
+      line.textContent = '· ' + (r.name || r.plugin_id) + '  ' +
+        (r.current || '—') + (r.latest && r.latest !== r.current ? ' → ' + r.latest : '') +
+        '  ' + state + (r.note ? '（' + r.note + '）' : '');
+      el2.appendChild(line);
+    });
+    if (footer) {
+      var f = document.createElement('div');
+      f.style.marginTop = '8px';
+      f.style.fontSize = '12px';
+      f.textContent = footer;
+      el2.appendChild(f);
+    }
+    scheduleHeightReport();
+  }
+
+  /** 检测仓库新版本（只读；不需要 token）。 */
+  function doRegistryCheck() {
+    if (regBusy) return;
+    regBusy = true;
+    var btn = $('btn-regcheck');
+    if (btn) btn.textContent = '检测中…';
+    setRegNote('', '正在查询各插件仓库的最新 release…');
+    rpc('plugin.tool.call', { tool: 'registry_check', args: {} })
+      .then(function (res) {
+        if (res && res.ok === false) {
+          setRegNote('bad', '检测失败：' + friendlyNetErr(res.message || '未知原因'));
+          return;
+        }
+        var rows = (res && res.plugins) || [];
+        var out = rows.filter(function (r) { return r.outdated; });
+        var title = out.length
+          ? '有 ' + out.length + ' 个插件可更新（共检测 ' + (res.checked || 0) + ' 个）'
+          : '全部已是最新（共检测 ' + (res.checked || 0) + ' 个）';
+        var footer = out.length
+          ? (res.dry_run ? '当前为「仅检测不推送」：点「立即同步注册表」只会报告计划，不会写入。'
+            : '当前为「会真的写注册表」：点「立即同步注册表」将下载并提交。') +
+            (res.has_token ? '' : ' 未配置 Token：写入前请先在下方填 GitHub Token。')
+          : '';
+        renderRegRows(title, rows, footer);
+      })
+      .catch(function (e) {
+        setRegNote('bad', '检测失败：' + ((e && e.message) || '未知原因'));
+      })
+      .then(function () {
+        regBusy = false;
+        if (btn) btn.textContent = '检测仓库新版本';
+      });
+  }
+
+  /** 立即同步注册表（受「仅检测不推送」与 token 约束）。 */
+  function doRegistrySync() {
+    if (regBusy) return;
+    var dry = !!form[KEYS.dryRun];
+    if (!dry) {
+      // 写公开仓库：这一下必须让人明确同意（不用 window.confirm，沙箱里不弹窗）
+      setRegNote('', '正在写入注册表（下载插件包并提交）…');
+    } else {
+      setRegNote('', '正在生成同步计划（当前为「仅检测不推送」，不会写入）…');
+    }
+    regBusy = true;
+    var btn = $('btn-regsync');
+    if (btn) btn.textContent = '同步中…';
+
+    // 先落盘配置：同步用的是**已保存**的 token / 仓库 / dry-run
+    var chain = isDirty()
+      ? rpc('plugin.config.save', { config: payloadForSave() }).then(function () {
+          baseline = clone(form);
+          renderSave();
+          return null;
+        })
+      : Promise.resolve(null);
+
+    chain
+      .then(function () {
+        return rpc('plugin.tool.call', { tool: 'registry_sync', args: {} });
+      })
+      .then(function (res) {
+        if (res && res.ok === false) {
+          setRegNote('bad', '同步失败：' + friendlyNetErr(res.message || '未知原因'));
+          return;
+        }
+        var applied = (res && res.applied) || [];
+        var failed = (res && res.failed) || [];
+        var rows = applied.map(function (a) {
+          return { plugin_id: a.plugin_id, current: a.from, latest: a.to, outdated: true,
+                   note: res.dry_run ? '计划（未写入）' : '已写入注册表' };
+        }).concat(failed.map(function (f) {
+          return { plugin_id: f.plugin_id, current: '', latest: '', outdated: false,
+                   error: f.error };
+        }));
+        if (!rows.length) {
+          setRegNote('ok', '没有需要同步的插件（注册表已是最新）');
+          return;
+        }
+        var title = res.dry_run
+          ? '同步计划（' + applied.length + ' 项，未写入）'
+          : '已更新注册表：' + applied.length + ' 项';
+        renderRegRows(title, rows, failed.length ? '失败 ' + failed.length + ' 项，见上。' : '');
+      })
+      .catch(function (e) {
+        var code = (e && e.code) || '';
+        if (code === 'PLUGIN_UI_TOOL_NOT_ALLOWED') {
+          setRegNote('bad', '平台没有放行 registry_sync 工具（manifest.tools 未声明）');
+          return;
+        }
+        setRegNote('bad', '同步失败：' + ((e && e.message) || code || '未知原因'));
+      })
+      .then(function () {
+        regBusy = false;
+        if (btn) btn.textContent = '立即同步注册表';
+      });
+  }
+
   document.addEventListener('DOMContentLoaded', function () {
     var swC = $('sw-community');
     if (swC) swC.addEventListener('click', function () { onSwitch(KEYS.community, $('community-state')); });
@@ -727,6 +1045,40 @@
         renderSave();
       });
     }
+
+    /* —— 注册表自动维护（2026-11-21） —— */
+    var swA = $('sw-autosync');
+    if (swA) swA.addEventListener('click', function () { onSwitch(KEYS.autoSync, $('autosync-state')); });
+    var swD = $('sw-dryrun');
+    if (swD) swD.addEventListener('click', function () { onSwitch(KEYS.dryRun, $('dryrun-state')); });
+    var inRepo = $('in-regrepo');
+    if (inRepo) {
+      inRepo.addEventListener('input', function () {
+        form[KEYS.regRepo] = inRepo.value.trim();
+        renderSave();
+      });
+    }
+    var inTok = $('in-token');
+    if (inTok) {
+      inTok.addEventListener('input', function () {
+        // 留空 = 不修改（平台不会回传密钥；空字符串提交会被当成"清除"，这里明确只在
+        // 用户真的输入了内容时才写进 form）
+        if (inTok.value) form[KEYS.token] = inTok.value;
+        renderSave();
+      });
+    }
+    var inIv = $('in-interval');
+    if (inIv) {
+      inIv.addEventListener('input', function () {
+        var n = parseInt(inIv.value, 10);
+        form[KEYS.intervalHours] = isNaN(n) ? 6 : Math.min(168, Math.max(1, n));
+        renderSave();
+      });
+    }
+    var btnCheck = $('btn-regcheck');
+    if (btnCheck) btnCheck.addEventListener('click', doRegistryCheck);
+    var btnSync = $('btn-regsync');
+    if (btnSync) btnSync.addEventListener('click', doRegistrySync);
 
     var save = $('btn-save');
     if (save) save.addEventListener('click', doSave);

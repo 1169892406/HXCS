@@ -146,6 +146,83 @@
         </div>
       </section>
 
+      <!-- ==================== ④½ 注册表自动维护（2026-11-21） ==================== -->
+      <section class="sec">
+        <h2>注册表自动维护</h2>
+        <p>自动检测各插件仓库的新版本，并按设定把新版本写回注册表</p>
+        <div class="card">
+          <div class="line">
+            <span class="lineL">
+              <b id="autosync-state">已关闭</b>
+              <i>打开后按「检测间隔」定时检查；受下方「仅检测不推送」约束</i>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked="false"
+              aria-label="自动更新注册表"
+              class="switch"
+              id="sw-autosync"
+            >
+              <i></i>
+            </button>
+          </div>
+          <div class="line">
+            <span class="lineL">
+              <b id="dryrun-state">仅检测不推送</b>
+              <i>关闭后才会真的下载插件包并提交 index.json（写公开仓库，请确认）</i>
+            </span>
+            <button
+              type="button"
+              role="switch"
+              aria-checked="true"
+              aria-label="仅检测不推送"
+              class="switch"
+              id="sw-dryrun"
+            >
+              <i></i>
+            </button>
+          </div>
+          <div class="row2" style="margin-top: 10px">
+            <input
+              type="text"
+              class="input mono"
+              id="in-regrepo"
+              placeholder="1169892406/HXCS-Registry"
+              aria-label="注册表仓库"
+            />
+            <input
+              type="text"
+              class="input mono"
+              id="in-token"
+              type="password"
+              placeholder="GitHub Token（写权限，可留空）"
+              aria-label="GitHub Token"
+            />
+          </div>
+          <div class="row2" style="margin-top: 10px">
+            <label class="lineL" style="flex: 1 1 auto">
+              <b>检测间隔（小时）</b>
+            </label>
+            <input
+              type="number"
+              class="input"
+              id="in-interval"
+              min="1"
+              max="168"
+              step="1"
+              style="max-width: 110px"
+              aria-label="检测间隔小时"
+            />
+          </div>
+          <div class="row2" style="margin-top: 12px">
+            <button type="button" class="btn" id="btn-regcheck">检测仓库新版本</button>
+            <button type="button" class="btn btn--primary" id="btn-regsync">立即同步注册表</button>
+          </div>
+          <div class="note" id="reg-result"></div>
+        </div>
+      </section>
+
       <!-- ============================ ⑤ 社区内容（只读） ============================ -->
       <section class="sec">
         <h2>注册插件</h2>
@@ -165,6 +242,9 @@
     </div>
 
     <!-- 经典脚本 + 相对路径（理由见文件头 ①②④）。 -->
-    <script src="./app.js"></script>
+    <!-- 平台 SDK 小工具（2026-11-23）：高度上报 + 平台滚动条 + 自适应布局。
+       第三方插件统一用它，别各写一套 ResizeObserver/clamp。 -->
+  <script src="./hx-plugin-ui.js"></script>
+  <script src="./app.js"></script>
   </body>
 </html>
