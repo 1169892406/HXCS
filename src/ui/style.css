@@ -316,7 +316,7 @@ code {
 .small { font-size: 12.5px; }
 
 /* ---------------------------------------------------------------- 「注册插件」表格
-   用户 2026-11-08 确认的效果稿：左右两列（HACS / HXCS），浅灰表头、细分割线、
+   用户 2026-11-08 确认的效果稿：左右两列（HA / HXCS），浅灰表头、细分割线、
    短列补位 —、表尾汇总行。 */
 
 .reg-table {
@@ -358,26 +358,3 @@ code {
   .row2 .input { flex: 1 1 100%; }
 }
 
-/* ---- HACS 商店浏览（2026-11-30）-------------------------------------
-   内置目录 + 服务端分页：只渲染当前一页（默认 50），避免几千行拖垮 DOM。
-   搜索框 + 类别页签一行排布，窄屏自动换行。 */
-.hacs { margin-top: 18px; border-top: 1px solid rgba(17, 24, 39, 0.09); padding-top: 14px; }
-.hacs__head { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
-.hacs__head b { font-size: 14px; }
-.hacs__hint { font-size: 12px; color: #9aa7b8; }
-.hacs__bar { display: flex; gap: 8px; align-items: center; margin: 10px 0; flex-wrap: wrap; }
-.hacs__tabs { display: inline-flex; border: 1px solid rgba(17, 24, 39, 0.12); border-radius: 8px; overflow: hidden; }
-.hacs__tab { appearance: none; border: none; background: #fff; color: #55657a; font-size: 13px; padding: 6px 14px; cursor: pointer; }
-.hacs__tab.is-on { background: #036bfd; color: #fff; }
-.hacs__bar .input { flex: 1 1 220px; min-width: 160px; }
-.hacs__list { margin-top: 4px; }
-.hacs__op { width: 96px; text-align: right; }
-.hacs__op .btn { min-width: 60px; }
-.hacs__op-note { margin-top: 8px; }
-.hacs__pager { display: flex; gap: 10px; align-items: center; justify-content: center; margin-top: 10px; }
-.hacs__pager .btn { min-width: 72px; }
-.hacs__pager .btn:disabled { opacity: 0.4; cursor: default; }
-.hacs__pinfo { font-size: 12px; color: #55657a; }
-
-/* 远程注册表失败时 HACS 区单独成块（内置目录不依赖网络） */
-.hacs--alone { margin-top: 12px; border-top: 1px solid rgba(17, 24, 39, 0.09); padding-top: 12px; }

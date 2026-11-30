@@ -755,9 +755,6 @@
       }
       div.setAttribute('data-testid', 'hxcs-ui-catalog-error');
       body.appendChild(div);
-      // ★ HACS 目录是**内置离线**的，绝不能被远程注册表失败连坐
-      // （2026-11-30：代理失效时 index.json 超时，但 HACS 浏览应照常可用）。
-      renderHacsSection(body, { alone: true });
       return;
     }
 
@@ -769,8 +766,6 @@
       d0.textContent = '注册表读取失败：' + friendlyNetErr(res.message || '插件返回失败') + '（可点「测试连通」排查）';
       d0.setAttribute('data-testid', 'hxcs-ui-catalog-error');
       body.appendChild(d0);
-      // 同上：HACS 是内置离线目录，远程注册表失败也要照常显示。
-      renderHacsSection(body, { alone: true });
       return;
     }
 
@@ -778,11 +773,15 @@
     var root = res.trust_root || {};
     // ## 「注册插件」左右两列表格（用户 2026-11-08 确认的效果稿）
     //
-    // · 左列「HACS 插件」= type:ha_integration（HA 集成包，经 worker 的
+    // · 左列「HA 插件」= type:ha_integration（HA 集成包，经 worker 的
     //   integration_install 通道安装进 HA 兼容运行时）
     // · 右列「HXCS 插件」= 其余（平台 .hpkg 包，经平台 installFromPackage 安装）
     // 两组都展示 —— 之前把 ha_integration 过滤掉不显示，用户看不到注册表里的
     // HA 集成有哪些。短列用 — 补位；表尾一行汇总数量与信任根。
+    //
+    // ★ 表头用「HA 插件」而不是 HACS（用户 2026-11-30）：「HACS 商店」那套
+    //   浏览/搜索/安装已移到应用市场的「可安装」面，这里是注册表只读清单，
+    //   只回答"注册表里有哪些 HA 集成包"，不该出现 HACS 这个名字。
     var hacs = plugins.filter(function (p) { return p && p.type === 'ha_integration'; });
     var hxcs = plugins.filter(function (p) { return p && p.type !== 'ha_integration'; });
     var rows = Math.max(hacs.length, hxcs.length, 1);
@@ -793,7 +792,7 @@
 
     var thead = document.createElement('thead');
     var htr = document.createElement('tr');
-    ['HACS 插件', 'HXCS 插件'].forEach(function (t) {
+    ['HA 插件', 'HXCS 插件'].forEach(function (t) {
       var th = document.createElement('th');
       th.textContent = t;
       htr.appendChild(th);
@@ -834,283 +833,9 @@
     foot.className = 'reg-table__foot';
     var fp = String(root.fingerprint || '').slice(0, 16);
     foot.textContent =
-      'HACS ' + hacs.length + ' 个 · HXCS ' + hxcs.length + ' 个 · 信任根：' +
+      'HA ' + hacs.length + ' 个 · HXCS ' + hxcs.length + ' 个 · 信任根：' +
       (root.key_id || '—') + '（指纹 ' + (fp || '—') + '）';
     body.appendChild(foot);
-
-    // 注册表之后追加「HACS 商店」浏览区（2026-11-30）。
-    renderHacsSection(body);
-  }
-
-  /* ------------------------------------------------------------------
-   * HACS 商店浏览（2026-11-30 用户：把 HACS 开源商店插件注册进来）
-   *
-   * 数据来自插件内置目录（hacs_catalog.json，6113 集成 + 1365 前端卡片），
-   * 服务端搜索 + 分页，前端只渲染一页 —— 几千条不会一次塞进 DOM。
-   * 安装走 hacs_install：插件按仓库解析最新 release 的 <domain>.zip，
-   * 下载后进 HA 兼容运行时并自动加载（与 midea 那条通道一致）。
-   * ------------------------------------------------------------------ */
-  var hacsKind = 'integration';
-  var hacsQuery = '';
-  var hacsPage = 1;
-  var hacsSeq = 0;
-  var hacsBusy = false;
-
-  function renderHacsSection(parent, opts) {
-    var alone = !!(opts && opts.alone);
-    var wrap = document.createElement('div');
-    wrap.className = 'hacs' + (alone ? ' hacs--alone' : '');
-    wrap.setAttribute('data-testid', 'hxcs-ui-hacs');
-
-    var head = document.createElement('div');
-    head.className = 'hacs__head';
-    var t = document.createElement('b');
-    t.textContent = 'HACS 商店';
-    head.appendChild(t);
-    var hint = document.createElement('span');
-    hint.className = 'hacs__hint';
-    hint.textContent = '（内置官方目录，安装时自动取最新 release）';
-    head.appendChild(hint);
-    wrap.appendChild(head);
-
-    var bar = document.createElement('div');
-    bar.className = 'hacs__bar';
-    var tabs = document.createElement('div');
-    tabs.className = 'hacs__tabs';
-    [['integration', '集成'], ['plugin', '前端卡片']].forEach(function (pair) {
-      var b = document.createElement('button');
-      b.type = 'button';
-      b.className = 'hacs__tab' + (hacsKind === pair[0] ? ' is-on' : '');
-      b.textContent = pair[1];
-      b.setAttribute('data-testid', 'hxcs-ui-hacs-tab-' + pair[0]);
-      b.addEventListener('click', function () {
-        if (hacsKind === pair[0]) return;
-        hacsKind = pair[0];
-        hacsPage = 1;
-        renderHacsSection_replace(wrap);
-        void loadHacs(wrap);
-      });
-      tabs.appendChild(b);
-    });
-    bar.appendChild(tabs);
-
-    var inp = document.createElement('input');
-    inp.className = 'input';
-    inp.type = 'search';
-    inp.placeholder = '搜索仓库名或 domain…';
-    inp.value = hacsQuery;
-    inp.setAttribute('data-testid', 'hxcs-ui-hacs-search');
-    inp.addEventListener('keydown', function (ev) {
-      if (ev.key === 'Enter') {
-        hacsQuery = inp.value.trim();
-        hacsPage = 1;
-        void loadHacs(wrap);
-      }
-    });
-    var sb = document.createElement('button');
-    sb.type = 'button';
-    sb.className = 'btn';
-    sb.textContent = '搜索';
-    sb.addEventListener('click', function () {
-      hacsQuery = inp.value.trim();
-      hacsPage = 1;
-      void loadHacs(wrap);
-    });
-    bar.appendChild(inp);
-    bar.appendChild(sb);
-    wrap.appendChild(bar);
-
-    var list = document.createElement('div');
-    list.className = 'hacs__list';
-    list.setAttribute('data-testid', 'hxcs-ui-hacs-list');
-    wrap.appendChild(list);
-
-    var pager = document.createElement('div');
-    pager.className = 'hacs__pager';
-    pager.setAttribute('data-testid', 'hxcs-ui-hacs-pager');
-    wrap.appendChild(pager);
-
-    parent.appendChild(wrap);
-    void loadHacs(wrap);
-    return wrap;
-  }
-
-  /** 切换类别时只重建表格区，不动外层结构（避免搜索框失焦）。 */
-  function renderHacsSection_replace(wrap) {
-    var tabs = wrap.querySelector('.hacs__tabs');
-    if (!tabs) return;
-    Array.prototype.forEach.call(tabs.children, function (b) {
-      var on = b.getAttribute('data-testid') === 'hxcs-ui-hacs-tab-' + hacsKind;
-      b.className = 'hacs__tab' + (on ? ' is-on' : '');
-    });
-  }
-
-  function loadHacs(wrap) {
-    var list = wrap.querySelector('.hacs__list');
-    var pager = wrap.querySelector('.hacs__pager');
-    if (!list) return;
-    var my = ++hacsSeq;
-    list.innerHTML = '';
-    var d = document.createElement('div');
-    d.className = 'desc';
-    d.textContent = '读取 HACS 目录…';
-    list.appendChild(d);
-    if (pager) pager.innerHTML = '';
-    rpc('plugin.tool.call', {
-      tool: 'hacs_catalog',
-      args: { kind: hacsKind, query: hacsQuery, page: hacsPage, page_size: 50 },
-    })
-      .then(function (res) {
-        if (my !== hacsSeq) return;
-        renderHacsList(wrap, { data: res });
-      })
-      .catch(function (e) {
-        if (my !== hacsSeq) return;
-        renderHacsList(wrap, { error: e });
-      });
-  }
-
-  function renderHacsList(wrap, outcome) {
-    var list = wrap.querySelector('.hacs__list');
-    var pager = wrap.querySelector('.hacs__pager');
-    if (!list) return;
-    list.innerHTML = '';
-    if (pager) pager.innerHTML = '';
-
-    if (outcome.error) {
-      var e = outcome.error;
-      var code = (e && e.code) || '';
-      var div = document.createElement('div');
-      div.className = 'note';
-      div.textContent = code === 'PLUGIN_UI_TOOL_NOT_ALLOWED'
-        ? '平台没有放行 hacs_catalog 调用：请确认插件 manifest 声明了该工具。'
-        : 'HACS 目录读取失败：' + friendlyNetErr((e && e.message) || code);
-      div.setAttribute('data-testid', 'hxcs-ui-hacs-error');
-      list.appendChild(div);
-      return;
-    }
-    var res = outcome.data || {};
-    if (res.ok === false) {
-      var d0 = document.createElement('div');
-      d0.className = 'note';
-      d0.textContent = 'HACS 目录读取失败：' + friendlyNetErr(res.message || '插件返回失败');
-      d0.setAttribute('data-testid', 'hxcs-ui-hacs-error');
-      list.appendChild(d0);
-      return;
-    }
-    var items = res.items || [];
-    if (!items.length) {
-      var empty = document.createElement('div');
-      empty.className = 'note';
-      empty.textContent = hacsQuery ? '没有匹配的条目。' : '目录为空。';
-      list.appendChild(empty);
-    }
-
-    var tbl = document.createElement('table');
-    tbl.className = 'reg-table';
-    tbl.setAttribute('data-testid', 'hxcs-ui-hacs-table');
-    var thead = document.createElement('thead');
-    var htr = document.createElement('tr');
-    ['名称 / 仓库', '操作'].forEach(function (t) {
-      var th = document.createElement('th');
-      th.textContent = t;
-      htr.appendChild(th);
-    });
-    thead.appendChild(htr);
-    tbl.appendChild(thead);
-    var tbody = document.createElement('tbody');
-    items.forEach(function (it) {
-      var tr = document.createElement('tr');
-      var td = document.createElement('td');
-      td.setAttribute('data-testid', 'hxcs-ui-hacs-item-' + (it.domain || ''));
-      var b = document.createElement('b');
-      b.textContent = it.domain || it.repo;
-      var repo = document.createElement('span');
-      repo.className = 'mono';
-      repo.textContent = ' ' + (it.repo || '');
-      td.appendChild(b);
-      td.appendChild(repo);
-      tr.appendChild(td);
-
-      var tda = document.createElement('td');
-      tda.className = 'hacs__op';
-      var btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn';
-      btn.textContent = '安装';
-      btn.addEventListener('click', function () {
-        if (hacsBusy) return;
-        hacsBusy = true;
-        var old = btn.textContent;
-        btn.disabled = true;
-        btn.textContent = '安装中…';
-        var note = wrap.querySelector('.hacs__op-note');
-        if (!note) {
-          note = document.createElement('div');
-          note.className = 'note hacs__op-note';
-          wrap.appendChild(note);
-        }
-        note.className = 'note hacs__op-note';
-        note.textContent = '正在安装 ' + (it.domain || it.repo) + '…';
-        rpc('plugin.tool.call', {
-          tool: 'hacs_install',
-          args: { repo: it.repo, domain: it.domain },
-        })
-          .then(function (r) {
-            if (r && r.ok === false) throw makeErr('HACS_INSTALL_FAILED', r.message || '安装失败');
-            var dom = (r && r.domain) || it.domain || it.repo;
-            note.className = 'note note--ok hacs__op-note';
-            note.textContent = '已安装 ' + dom + (r && r.version ? '（v' + r.version + '）' : '') +
-              (r && r.loaded === false && r.load_error ? '（已解压，加载失败：' + r.load_error + '）' : '');
-          })
-          .catch(function (err) {
-            note.className = 'note note--bad hacs__op-note';
-            note.textContent = '安装失败：' + friendlyNetErr((err && err.message) || String(err));
-          })
-          .then(function () {
-            hacsBusy = false;
-            btn.disabled = false;
-            btn.textContent = old;
-          });
-      });
-      tda.appendChild(btn);
-      tr.appendChild(tda);
-      tbody.appendChild(tr);
-    });
-    tbl.appendChild(tbody);
-    list.appendChild(tbl);
-
-    if (pager) {
-      var total = res.total || 0;
-      var pageSize = res.page_size || 50;
-      var pages = Math.max(1, Math.ceil(total / pageSize));
-      var btnPrev = document.createElement('button');
-      btnPrev.type = 'button';
-      btnPrev.className = 'btn';
-      btnPrev.textContent = '上一页';
-      btnPrev.disabled = (res.page || 1) <= 1;
-      btnPrev.addEventListener('click', function () {
-        if (hacsPage <= 1) return;
-        hacsPage -= 1;
-        void loadHacs(wrap);
-      });
-      var btnNext = document.createElement('button');
-      btnNext.type = 'button';
-      btnNext.className = 'btn';
-      btnNext.textContent = '下一页';
-      btnNext.disabled = !res.has_more;
-      btnNext.addEventListener('click', function () {
-        if (!res.has_more) return;
-        hacsPage += 1;
-        void loadHacs(wrap);
-      });
-      var info = document.createElement('span');
-      info.className = 'hacs__pinfo';
-      info.textContent = '第 ' + (res.page || 1) + '/' + pages + ' 页 · 共 ' + total + ' 条';
-      pager.appendChild(btnPrev);
-      pager.appendChild(info);
-      pager.appendChild(btnNext);
-    }
   }
 
 
