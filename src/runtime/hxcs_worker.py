@@ -465,23 +465,27 @@ class HxcsWorker:
         now_ts = time.time()
         proxy_dead = bool(proxy) and now_ts < getattr(self, "_proxy_dead_until", 0.0) \
             and getattr(self, "_proxy_dead_addr", "") == proxy
-        attempts: list[tuple[str, str]] = []
+        # ## GitHub 地址：镜像**优先**（2026-11-30 实测）
+        #
+        # raw.githubusercontent.com 直连抖动极大（5 次里 1 次 5.6s、4 次 30s 超时），
+        # 而镜像稳定 1s 级。平台 RPC 硬上限 30s（超时杀 worker），直连先挂 20s
+        # 就把预算烧光、连镜像的机会都没有 —— 所以顺序必须是镜像在前、直连在后
+        # 且给短超时（个别网络只有直连能通，留个兜底）。
+        mirror = self._mirror_of(url)
+        attempts: list[tuple[str, str, str, float]] = []
+        if mirror:
+            attempts.append(("mirror", "", mirror, min(to, 12.0)))
         if proxy and not proxy_dead:
-            attempts.append(("proxy", proxy))
-        attempts.append(("direct", ""))
-        # 直连也失败时，**再把代理补试一次**（2026-11-21）：单次代理抖动不该
-        # 让功能直接不可用；这条服务在这台机器上是唯一能出网的通道。
+            attempts.append(("proxy", proxy, url, min(to, 10.0)))
+        # GitHub 地址的直连只给 8s（给镜像留预算）；其它地址按原超时。
+        attempts.append(("direct", "", url, min(to, 8.0) if mirror else to))
         if proxy and not proxy_dead:
-            attempts.append(("proxy-retry", proxy))
+            attempts.append(("proxy-retry", proxy, url, min(to, 10.0)))
 
         last_err: Exception | None = None
-        # 代理是唯一可用通道时不能给太短的超时：以前 5s 一到就判死，随后
-        # 5 分钟内只走直连（直连被墙 = 必然超时）⇒ 用户看到"时好时坏"。
-        PROXY_TRY_TIMEOUT = 10.0
-        for kind, px in attempts:
+        for kind, px, cur_url, attempt_timeout in attempts:
             try:
-                attempt_timeout = min(to, PROXY_TRY_TIMEOUT) if kind.startswith("proxy") else to
-                return self._http_get_once(url, max_bytes, headers, px, attempt_timeout)
+                return self._http_get_once(cur_url, max_bytes, headers, px, attempt_timeout)
             except Exception as exc:  # noqa: BLE001 —— 网络层什么都可能抛
                 last_err = exc
                 if kind.startswith("proxy"):
@@ -492,11 +496,29 @@ class HxcsWorker:
                     if fast_fail:
                         self._proxy_dead_until = time.time() + 30.0
                         self._proxy_dead_addr = px
-                    continue
-                raise
+                continue
         if last_err is not None:
             raise last_err
         raise RuntimeError(f"请求失败：{url}")
+
+    # 镜像前缀（顺序即优先级）。2026-11-30 实测（本机直连）：
+    #   gh-proxy.com 1.0s / ghproxy.net 慢且偶发挂 / raw 直连抖动大。
+    MIRROR_PREFIXES = ("https://gh-proxy.com/", "https://ghproxy.net/")
+
+    @classmethod
+    def _mirror_of(cls, url: str) -> str | None:
+        """把 GitHub 直链换成镜像链；非 GitHub 地址返回 None（不该走镜像）。"""
+        if not url.startswith("https://"):
+            return None
+        u = str(url)
+        if not (u.startswith("https://raw.githubusercontent.com/")
+                or u.startswith("https://github.com/")
+                or u.startswith("https://objects.githubusercontent.com/")
+                or u.startswith("https://release-assets.githubusercontent.com/")):
+            return None
+        if u.startswith(cls.MIRROR_PREFIXES[0]) or u.startswith(cls.MIRROR_PREFIXES[1]):
+            return None
+        return cls.MIRROR_PREFIXES[0] + u
 
     def _http_once(self, method: str, url: str, max_bytes: int, headers: dict[str, str],
                    proxy: str, timeout: float, body: bytes | None = None,
@@ -1262,13 +1284,16 @@ class HxcsWorker:
         实测（服务器直连）：gh-proxy.com 7.2s / ghproxy.net 91s / 直连超时。
         平台 RPC 硬上限 30s（超时杀 worker），所以**镜像优先**：
         直连放最后且只给 6s，否则一次白等 20s 就把预算烧光（实测 30s 超时）。
+
+        注：`_http_get` 自 2026-11-30 起对 GitHub 地址已内置"镜像优先"策略，
+        这里保留显式列表是为了让下载超时更宽松（默认 12s 对 64MB 包偏紧）。
         """
         last: Exception | None = None
         if url.startswith("https://github.com/"):
             # 镜像优先（直连已知不可用，别先烧 20s 预算）
             attempts = [
-                ("https://gh-proxy.com/" + url, 20.0),
-                ("https://ghproxy.net/" + url, 20.0),
+                ("https://gh-proxy.com/" + url, 22.0),
+                ("https://ghproxy.net/" + url, 22.0),
                 (url, 6.0),  # 个别网络直连能通，兜底给短超时
             ]
         else:
