@@ -1,3 +1,4 @@
-src/runtime/__pycache__/
+src/build/
+.resign-backup/
 __pycache__/
 *.pyc

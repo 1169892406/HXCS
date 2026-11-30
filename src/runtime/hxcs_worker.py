@@ -379,6 +379,9 @@ class HxcsWorker:
         self.draining = False
         self.config: dict[str, Any] = {}
         self.catalog_cache: dict[str, Any] | None = None
+        # HACS 内置目录（2026-11-30）：首次访问时从包内 hacs_catalog.json 读一次，
+        # 之后驻留内存。离线、毫秒级、不碰网络 —— 详情见 op_hacs_catalog 注释。
+        self._hacs_cache: dict[str, Any] | None = None
 
     # —— 配置 ——————————————————————————————————————————————
 
@@ -1142,6 +1145,170 @@ class HxcsWorker:
                     result["loaded"].append({"domain": domain, "entry_id": "", "state": "installed"})
         return result
 
+    def _hacs_doc(self) -> dict[str, Any]:
+        """读包内内置的 HACS 目录（只读一次，之后驻留内存）。
+
+        ## 为什么内置而不是现拉（2026-11-30 用户：「读取商店插件列表注册到
+        ## HXCS 兼容 HA 插件列表中来」）
+
+        hacs/default 仓库只有 `owner/repo` 字符串清单，真正的 domain/manifest
+        在各个仓库里 —— HACS 官方也是**安装时**才解析 release。所以：
+          · 浏览：内置这份清单（6113 集成 + 1365 前端卡片），离线毫秒级；
+          · 安装：才按 source_repo 打一次 GitHub API 取最新 release 的 <domain>.zip。
+        这样「打开列表」永远不碰网络，也不受代理/限流影响；
+        代价只是清单随插件版本更新（重新生成 hacs_catalog.json 再发包）。
+        """
+        if self._hacs_cache is not None:
+            return self._hacs_cache
+        here = Path(__file__).resolve().parent
+        path = here / "hacs_catalog.json"
+        if not path.is_file():
+            raise RuntimeError("内置 HACS 目录缺失（包内 hacs_catalog.json 不存在）")
+        self._hacs_cache = json.loads(path.read_text(encoding="utf-8"))
+        return self._hacs_cache
+
+    def op_hacs_catalog(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """HACS 商店浏览：对内置目录做**服务端**搜索/分页。
+
+        ## 为什么要服务端分页（别在前端切）
+        6113+1365 条全量返回会被平台插件的响应信封拦住（插件→宿主回包有字节
+        上限），且 iframe 一次渲染几千行会卡死。所以只返回当前页（默认 50），
+        搜索/翻页都在这里做 —— UI 只负责显示一页。
+
+        ## 参数（都可缺省）
+          kind:   "integration"（默认）| "plugin"
+          query:  子串匹配 owner/repo 或 domain（不区分大小写）
+          page:   1 起，默认 1
+          page_size: 默认 50，上限 200
+        返回 {kind, total, page, page_size, has_more, items:[{repo, domain, type}]}
+        """
+        doc = self._hacs_doc()
+        kind = str(payload.get("kind") or "integration").strip().lower()
+        if kind not in ("integration", "plugin"):
+            kind = "integration"
+        rows = doc.get("integrations" if kind == "integration" else "plugins") or []
+        q = str(payload.get("query") or "").strip().lower()
+        if q:
+            rows = [r for r in rows if q in str(r[0]).lower() or q in str(r[1]).lower()]
+        try:
+            page = int(payload.get("page") or 1)
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            page_size = int(payload.get("page_size") or 50)
+        except (TypeError, ValueError):
+            page_size = 50
+        page = max(1, page)
+        page_size = max(1, min(200, page_size))
+        total = len(rows)
+        start = (page - 1) * page_size
+        chunk = rows[start:start + page_size]
+        items = [{"repo": r[0], "domain": r[1],
+                  "type": "ha_integration" if kind == "integration" else "ha_plugin"}
+                 for r in chunk]
+        return {
+            "kind": kind,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "has_more": start + len(chunk) < total,
+            "items": items,
+        }
+
+    def op_hacs_install(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """安装一条 HACS 目录条目：按 source_repo 解析最新 release 的 <domain>.zip，
+        下载后复用 op_integration_install 的落地+自动加载逻辑。
+
+        ## 为什么单独一条 op 而不是让前端拼 package_url
+        HACS 的资产名是 `<domain>.zip`（不带版本号），且版本要先查 GitHub API
+        才知道 —— 这是唯一必须联网的一步，放这里（安装本就是长操作）而不放
+        浏览路径。复用 `_latest_release`（列 20 条挑最大，兼容全 prerelease）。
+
+        参数：repo（owner/repo，必填）| domain（可选，缺省用目录推的）
+        返回：{domain, version, tag, asset, bytes, loaded, load_error}
+        """
+        repo = str(payload.get("repo") or "").strip()
+        if "/" not in repo:
+            raise RuntimeError("缺少 repository（形如 owner/repo）")
+        rel = self._latest_release(repo)
+        if not rel:
+            raise RuntimeError(f"{repo} 没有可用的 release")
+        domain_hint = str(payload.get("domain") or repo.rsplit("/", 1)[-1]).strip()
+        asset = self._pick_hacs_zip(domain_hint, rel.get("assets") or [])
+        if not asset:
+            raise RuntimeError(f"{repo} 最新 release {rel.get('tag')} 里没有 <domain>.zip 资产")
+        body = self._download_release_asset(asset["url"])
+        inner = self._install_zip_bytes(body, domain_hint)
+        return {
+            "domain": inner.get("domain") or domain_hint,
+            "version": rel.get("version"),
+            "tag": rel.get("tag"),
+            "asset": asset.get("name"),
+            "bytes": inner.get("bytes"),
+            "loaded": inner.get("loaded"),
+            "load_error": inner.get("load_error"),
+        }
+
+    def _download_release_asset(self, url: str) -> bytes:
+        """下载 GitHub release 资产，**带镜像回退**（2026-11-30 实测）。
+
+        ## 为什么必须镜像
+        直连 `github.com/.../releases/download/...` 会 302 到
+        `release-assets.githubusercontent.com`（Azure Blob），本机到那台
+        的 TLS 握手直接超时（实测 handshake operation timed out）。
+        而 **API 域名 api.github.com 直连是通的**（1.9s）—— 所以解析元数据
+        不用镜像，只有**下二进制**这一步要走镜像。
+
+        实测（服务器直连）：gh-proxy.com 7.2s / ghproxy.net 91s / 直连超时。
+        平台 RPC 硬上限 30s（超时杀 worker），所以**镜像优先**：
+        直连放最后且只给 6s，否则一次白等 20s 就把预算烧光（实测 30s 超时）。
+        """
+        last: Exception | None = None
+        if url.startswith("https://github.com/"):
+            # 镜像优先（直连已知不可用，别先烧 20s 预算）
+            attempts = [
+                ("https://gh-proxy.com/" + url, 20.0),
+                ("https://ghproxy.net/" + url, 20.0),
+                (url, 6.0),  # 个别网络直连能通，兜底给短超时
+            ]
+        else:
+            attempts = [(url, 20.0)]
+        for u, to in attempts:
+            try:
+                return self._http_get(u, max_bytes=64 << 20, timeout=to)
+            except Exception as exc:  # noqa: BLE001
+                last = exc
+                continue
+        raise RuntimeError(f"下载 release 资产失败（含镜像回退）：{last}")
+
+    @classmethod
+    def _pick_hacs_zip(cls, domain: str, assets: list[dict[str, Any]]) -> dict[str, Any] | None:
+        """从 HACS release 资产里挑 `<domain>.zip`（大小写/分隔符归一）。
+
+        ## 为什么不复用 _pick_asset
+        `_pick_asset` 是给平台 .hpkg 用的：要求 `.hpkg` 后缀且文件名里带**版本号**。
+        HACS 的集成包是 `<domain>.zip`，**不带**版本号（版本在 tag 上），条件完全不同。
+
+        HACS 常见形态：
+          · 单集成：`<domain>.zip`（推荐形态，根下就是集成目录）
+          · 整个仓库：`<repo>.zip`（根下是一个目录树，install 时有兜底识别）
+        优先精确 `<domain>.zip`，其次任意单一 .zip，最后放弃。
+        """
+        want = cls._norm_name(domain)
+        zips = [a for a in assets or [] if str(a.get("name") or "").lower().endswith(".zip")]
+        if not zips:
+            return None
+        for a in zips:
+            stem = str(a.get("name") or "")[:-4]
+            if cls._norm_name(stem) == want:
+                return a
+        for a in zips:
+            stem = str(a.get("name") or "")[:-4]
+            if want and want in cls._norm_name(stem):
+                return a
+        # 兜底：只有一个 zip 就用它（很多 HACS 集成直接发整仓 zip）
+        return zips[0] if len(zips) == 1 else None
+
     def op_integration_install(self, payload: dict[str, Any]) -> dict[str, Any]:
         """下载 HA 集成 zip 并解压到持久化 integrations 目录。
 
@@ -1172,6 +1339,10 @@ class HxcsWorker:
             got = hashlib.sha256(body).hexdigest()
             if got != expect:
                 raise RuntimeError(f"包摘要不匹配：期望 {expect[:16]}… 实际 {got[:16]}…")
+        return self._install_zip_bytes(body, str(payload.get("domain") or ""))
+
+    def _install_zip_bytes(self, body: bytes, domain_hint: str = "") -> dict[str, Any]:
+        """把已下载的集成 zip 字节解压落地并加载（install 与 hacs_install 共用）。"""
         # 解压到持久化目录
         integ_dir = self._integrations_dir()
         if integ_dir is None:
@@ -1182,24 +1353,45 @@ class HxcsWorker:
             names = zf.namelist()
             # zip 根目录下的第一个目录名即集成 domain（HA 约定）
             roots = [n.split("/")[0] for n in names if "/" in n]
-            domain = payload.get("domain") or (roots[0] if roots else "integration")
+            domain = domain_hint or (roots[0] if roots else "integration")
             tmp = Path(tempfile.mkdtemp(prefix="hx-integ-", dir=str(integ_dir)))
             try:
                 zf.extractall(tmp)
                 src = tmp / domain
                 if not src.is_dir():
-                    # 兜底：zip 内没有以 domain 命名的目录，取唯一的子目录
-                    subs = [d for d in tmp.iterdir() if d.is_dir()]
-                    if len(subs) != 1:
-                        raise RuntimeError(f"zip 结构无法识别：根下应只有一个目录")
-                    src = subs[0]
+                    # ★ 先判平铺（2026-11-30 实测 midea_ac_lan.zip）：HACS 单集成
+                    # 最常见形态是 manifest.json 与各 .py 直接在**根下**。
+                    # 必须先判这个 —— 平铺包里往往只有一个 `translations/`
+                    # 子目录，若先走"唯一子目录"兜底就会把 translations 当成
+                    # 集成目录，报「缺少 manifest.json」。
+                    if (tmp / "manifest.json").is_file():
+                        src = tmp
+                    else:
+                        subs = [d for d in tmp.iterdir() if d.is_dir()]
+                        if len(subs) == 1:
+                            src = subs[0]
+                        else:
+                            raise RuntimeError("zip 结构无法识别：根下应只有一个目录或 manifest.json")
                 # 校验 manifest 存在
-                if not (src / "manifest.json").exists():
+                if not (src / "manifest.json").is_file():
                     raise RuntimeError("集成包缺少 manifest.json")
+                # HA 集成清单里的 domain 才是权威（平铺 zip 的 domain_hint
+                # 可能只是仓库名）；能读出来就校正 dest 目录名。
+                try:
+                    _mf = json.loads((src / "manifest.json").read_text(encoding="utf-8"))
+                    if str(_mf.get("domain") or "").strip():
+                        domain = str(_mf["domain"]).strip()
+                except Exception:
+                    pass
                 dest = integ_dir / domain
                 if dest.exists():
                     shutil.rmtree(dest)
-                shutil.move(str(src), str(dest))
+                if src == tmp:
+                    # 平铺形态：tmp 本身要整体搬走，不能 shutil.move(tmp, dest)
+                    # 到自身子路径；用 copytree 后由 finally 清理 tmp。
+                    shutil.copytree(str(tmp), str(dest))
+                else:
+                    shutil.move(str(src), str(dest))
                 # ## 安装即加载（用户 2026-11-01 要求）
                 #
                 # "安装就应该直接进已安装列表，不需要单独点加载"。

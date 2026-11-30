@@ -3,7 +3,7 @@
   "api_version": "2",
   "plugin_id": "homex.hxcs",
   "name": "HXCS 社区商店",
-  "version": "1.1.5",
+  "version": "1.2.3",
   "type": "service_integration",
   "runtime": "python",
   "publisher": {
@@ -102,7 +102,7 @@
   },
   "signature": {
     "algorithm": "ed25519",
-    "key_id": "hx-mi-community",
+    "key_id": "homex-official",
     "value": ""
   },
   "min_api_version": "2",
@@ -194,6 +194,63 @@
       {
         "name": "integration_install",
         "title": "安装集成"
+      },
+      {
+        "name": "hacs_catalog",
+        "title": "浏览 HACS 商店",
+        "risk": "low",
+        "description": "浏览 HACS 官方目录（内置 6113 集成 + 1365 前端卡片），服务端搜索与分页",
+        "args_schema": {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "title": "类别",
+              "default": "integration",
+              "description": "integration（HA 集成）或 plugin（前端卡片）"
+            },
+            "query": {
+              "type": "string",
+              "title": "搜索",
+              "description": "按仓库名或 domain 子串匹配，留空列出全部"
+            },
+            "page": {
+              "type": "number",
+              "title": "页码",
+              "default": 1
+            },
+            "page_size": {
+              "type": "number",
+              "title": "每页条数",
+              "default": 50,
+              "description": "1~200"
+            }
+          }
+        }
+      },
+      {
+        "name": "hacs_install",
+        "title": "安装 HACS 集成",
+        "risk": "medium",
+        "description": "按仓库解析最新 release 的 <domain>.zip 并安装进 HA 兼容运行时",
+        "args_schema": {
+          "type": "object",
+          "properties": {
+            "repo": {
+              "type": "string",
+              "title": "仓库",
+              "description": "形如 owner/repo"
+            },
+            "domain": {
+              "type": "string",
+              "title": "集成标识",
+              "description": "可选，缺省用仓库名"
+            }
+          },
+          "required": [
+            "repo"
+          ]
+        }
       },
       {
         "name": "integration_remove",
