@@ -378,3 +378,6 @@ code {
 .hacs__pager .btn { min-width: 72px; }
 .hacs__pager .btn:disabled { opacity: 0.4; cursor: default; }
 .hacs__pinfo { font-size: 12px; color: #55657a; }
+
+/* 远程注册表失败时 HACS 区单独成块（内置目录不依赖网络） */
+.hacs--alone { margin-top: 12px; border-top: 1px solid rgba(17, 24, 39, 0.09); padding-top: 12px; }

@@ -755,6 +755,9 @@
       }
       div.setAttribute('data-testid', 'hxcs-ui-catalog-error');
       body.appendChild(div);
+      // ★ HACS 目录是**内置离线**的，绝不能被远程注册表失败连坐
+      // （2026-11-30：代理失效时 index.json 超时，但 HACS 浏览应照常可用）。
+      renderHacsSection(body, { alone: true });
       return;
     }
 
@@ -766,6 +769,8 @@
       d0.textContent = '注册表读取失败：' + friendlyNetErr(res.message || '插件返回失败') + '（可点「测试连通」排查）';
       d0.setAttribute('data-testid', 'hxcs-ui-catalog-error');
       body.appendChild(d0);
+      // 同上：HACS 是内置离线目录，远程注册表失败也要照常显示。
+      renderHacsSection(body, { alone: true });
       return;
     }
 
@@ -851,9 +856,10 @@
   var hacsSeq = 0;
   var hacsBusy = false;
 
-  function renderHacsSection(parent) {
+  function renderHacsSection(parent, opts) {
+    var alone = !!(opts && opts.alone);
     var wrap = document.createElement('div');
-    wrap.className = 'hacs';
+    wrap.className = 'hacs' + (alone ? ' hacs--alone' : '');
     wrap.setAttribute('data-testid', 'hxcs-ui-hacs');
 
     var head = document.createElement('div');
