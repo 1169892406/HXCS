@@ -735,11 +735,13 @@
             if (!r || !r.domain) return;
             plugins.push({
               plugin_id: r.domain,
-              name: r.domain,
-              version: '',
+              name: r.name || r.domain,        // 真实名称（HACS 元数据 manifest_name）
+              version: r.version || '',        // 最新版本（HACS 元数据 last_version）
               type: 'ha_integration',
               license: '',
               source_repo: r.repo,
+              description: r.desc || '',
+              github_stars: r.stars || 0,
               __hacs: true,
             });
           });
@@ -869,7 +871,11 @@
           v.textContent = ' v' + (p.version || '—');
           var lic = document.createElement('span');
           lic.className = 'reg-table__lic';
-          lic.textContent = (p.license ? ' ' + p.license : '');
+          // HACS 来源的行没有 license，改显示 GitHub 星数（元数据自带，非编造）
+          lic.textContent = p.__hacs
+            ? (' ★' + (p.github_stars || 0))
+            : (p.license ? ' ' + p.license : '');
+          if (p.description) td.title = p.description;
           td.appendChild(b);
           td.appendChild(v);
           td.appendChild(lic);

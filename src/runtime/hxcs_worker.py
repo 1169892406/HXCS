@@ -1179,6 +1179,12 @@ class HxcsWorker:
           · 安装：才按 source_repo 打一次 GitHub API 取最新 release 的 <domain>.zip。
         这样「打开列表」永远不碰网络，也不受代理/限流影响；
         代价只是清单随插件版本更新（重新生成 hacs_catalog.json 再发包）。
+
+        ## schema 2 起字段变多（2026-12-01 用户「版本信息丢失了」）
+        第一版只有 [repo, domain]，界面上一片 `v—`。现在并入 HACS 官方元数据
+        （data-v2.hacs.xyz）的 名称/版本/简介/星数/下载/更新日期，行是定长数组，
+        字段名在 doc["columns"] 里只出现一次（列式，省体积）。
+        schema 1 的旧文档也能读（行短就按缺失处理）。
         """
         if self._hacs_cache is not None:
             return self._hacs_cache
@@ -1202,7 +1208,8 @@ class HxcsWorker:
           query:  子串匹配 owner/repo 或 domain（不区分大小写）
           page:   1 起，默认 1
           page_size: 默认 50，上限 200
-        返回 {kind, total, page, page_size, has_more, items:[{repo, domain, type}]}
+        返回 {kind, total, page, page_size, has_more,
+              items:[{repo, domain, name, version, desc, stars, downloads, updated, type}]}
         """
         doc = self._hacs_doc()
         kind = str(payload.get("kind") or "integration").strip().lower()
@@ -1211,7 +1218,11 @@ class HxcsWorker:
         rows = doc.get("integrations" if kind == "integration" else "plugins") or []
         q = str(payload.get("query") or "").strip().lower()
         if q:
-            rows = [r for r in rows if q in str(r[0]).lower() or q in str(r[1]).lower()]
+            # 搜索覆盖 repo / domain / 名称（用户在列表里看到的三个字段都要能搜）
+            rows = [r for r in rows
+                    if q in str(r[0]).lower()
+                    or q in str(r[1]).lower()
+                    or (len(r) > 2 and q in str(r[2]).lower())]
         try:
             page = int(payload.get("page") or 1)
         except (TypeError, ValueError):
@@ -1225,9 +1236,8 @@ class HxcsWorker:
         total = len(rows)
         start = (page - 1) * page_size
         chunk = rows[start:start + page_size]
-        items = [{"repo": r[0], "domain": r[1],
-                  "type": "ha_integration" if kind == "integration" else "ha_plugin"}
-                 for r in chunk]
+        typ = "ha_integration" if kind == "integration" else "ha_plugin"
+        items = [self._hacs_row(r, typ) for r in chunk]
         return {
             "kind": kind,
             "total": total,
@@ -1235,6 +1245,23 @@ class HxcsWorker:
             "page_size": page_size,
             "has_more": start + len(chunk) < total,
             "items": items,
+        }
+
+    @staticmethod
+    def _hacs_row(r: list, typ: str) -> dict[str, Any]:
+        """把列式一行展开成对象；缺失列按空值处理（兼容 schema 1 的短行）。"""
+        def at(i: int, default: Any = "") -> Any:
+            return r[i] if len(r) > i and r[i] is not None else default
+        return {
+            "repo": at(0),
+            "domain": at(1),
+            "name": at(2) or at(1),
+            "version": at(3),
+            "desc": at(4),
+            "stars": at(5, 0),
+            "downloads": at(6, 0),
+            "updated": at(7),
+            "type": typ,
         }
 
     def op_hacs_install(self, payload: dict[str, Any]) -> dict[str, Any]:

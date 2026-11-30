@@ -1,26 +1,37 @@
 #!/usr/bin/env python3
-"""把 hacs/default 仓库清单编译成 HXCS 插件内置的紧凑目录。
+"""把 hacs/default 仓库清单 + HACS 官方元数据编译成 HXCS 插件内置目录。
 
 用法（在 HXCS/ 下）：
     python3 tools/build_hacs_catalog.py
 
-输入：tools/hacs-source/integration.json、tools/hacs-source/plugin.json
-     （都是 JSON 数组，元素形如 "owner/repo"，来自 hacs/default 仓库）
+输入（tools/hacs-source/ 内，均可重新下载）：
+  integration.json / plugin.json
+      hacs/default 的仓库清单，JSON 数组，元素 "owner/repo"。
+  meta-integration.json / meta-plugin.json
+      https://data-v2.hacs.xyz/{integration,plugin}/data.json
+      —— HACS 官方元数据 CDN，按 GitHub repo id 索引，含
+         manifest_name（真实名称）、last_version（最新版本）、description、
+         stargazers_count、downloads、last_updated、domain。
+
 输出：src/runtime/hacs_catalog.json
 
-## 为什么要内置而不是运行时去拉
+## 为什么必须带版本（2026-12-01 用户「版本信息丢失了」）
 
-1) 插件 iframe 与 worker 都不该为「打开列表」这一下做几千次网络请求；
-   hacs/default 只有仓库名，真正的 domain / manifest 在各自仓库里，
-   HACS 官方也是**安装时**才去解析 release。
-2) 内置 = 离线可用、毫秒级、完全不受代理/限流影响。
-3) 安装时再按 source_repo 解析最新 release 的 <domain>.zip，
-   用现有 _latest_release + 资产挑选逻辑即可。
+第一版只用了 hacs/default 的 "owner/repo" 清单 —— 那份清单**只有仓库名**，
+于是界面上一片 `v—`。版本/名称/简介都在 HACS 官方元数据里，本来就有，
+是没接上。
 
-## 为什么用数组而不是对象
+## 为什么不在安装时才查版本
 
-6113 + 1365 条如果每条都带 "repo"/"domain"/"type" 键，JSON 会涨到 ~700KB；
-用 [repo, domain] 两个元素的数组，体积压到 ~300KB（.hpkg 里再压缩更小）。
+浏览列表要显示版本，若逐仓库打 GitHub API，6113 个 = 6113 次请求（还会限流）。
+HACS 官方也是定期把元数据聚合成一份 CDN 快照给前端用。我们照它的做法：
+**编译期打进包里**，运行时零网络。
+
+## 体积与压缩
+
+用"列式"压缩：字段名只出现一次，行是定长数组。6113 行的全量字段
+（名称/版本/简介/星数/下载/更新日期/仓库）约 2.6MB —— .hpkg 是 zip，
+压缩后约占几百 KB，可接受；换来打开列表即可显示版本，不再一片 `v—`。
 """
 from __future__ import annotations
 
@@ -32,59 +43,90 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "tools" / "hacs-source"
 OUT = ROOT / "src" / "runtime" / "hacs_catalog.json"
 
-
-def norm_domain(repo: str) -> str:
-    """由 owner/repo 推一个默认 domain（repo 名小写）。
-
-    仅作**展示与去重**用；真实 domain 以安装时解压出的 manifest.json 为准
-    （op_integration_install 会优先用 zip 根目录/清单里的 domain）。
-    """
-    name = repo.rsplit("/", 1)[-1].strip().lower()
-    # HA domain 只允许小写字母数字下划线
-    out = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in name)
-    return out or "integration"
+# 行内字段顺序（列式），改这里必须同步改 worker 的 _hacs_rows()
+COLUMNS = ["repo", "domain", "name", "version", "desc", "stars", "downloads", "updated"]
 
 
-def load_list(path: pathlib.Path) -> list[str]:
+def load_json(path: pathlib.Path):
     if not path.is_file():
-        raise SystemExit(f"缺少源文件：{path}")
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, list):
-        raise SystemExit(f"{path} 不是数组")
-    return [str(x).strip() for x in data if str(x).strip()]
+        return None
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def build_index(meta: dict | None) -> dict[str, dict]:
+    """把元数据索引成 full_name(小写) -> 条目，方便按 hacs/default 的 owner/repo 查。"""
+    out: dict[str, dict] = {}
+    if not meta:
+        return out
+    for _id, v in meta.items():
+        fn = str(v.get("full_name") or "").strip()
+        if not fn:
+            continue
+        out[fn.lower()] = v
+    return out
+
+
+def rows_for(repos: list[str], meta_idx: dict[str, dict]) -> list[list]:
+    seen: set[str] = set()
+    rows: list[list] = []
+    for repo in repos:
+        repo = str(repo or "").strip()
+        if "/" not in repo:
+            continue
+        key = repo.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        m = meta_idx.get(key) or {}
+        domain = str(m.get("domain") or "").strip().lower()
+        if not domain:
+            # 元数据缺失时退回仓库名（仅展示用；安装时以 zip 内 manifest 为准）
+            domain = "".join(c if (c.isalnum() or c == "_") else "_"
+                             for c in repo.rsplit("/", 1)[-1].lower()) or "integration"
+        name = str(m.get("manifest_name") or "").strip() or domain
+        # HACS 元数据的 last_version 有的带 v 前缀（v1.5.2）、有的不带（0.6.3）。
+        # 统一去掉前导 v/V，界面再自己加 "v" —— 否则出现 "vv1.5.2"。
+        version = str(m.get("last_version") or "").strip().lstrip("vV")
+        desc = str(m.get("description") or "").strip()
+        # 简介截断：列表只显示两行，全文没展示位；截 160 字符控制体积
+        if len(desc) > 160:
+            desc = desc[:159].rstrip() + "…"
+        stars = int(m.get("stargazers_count") or 0)
+        downloads = int(m.get("downloads") or 0)
+        updated = str(m.get("last_updated") or "")[:10]
+        rows.append([repo, domain, name, version, desc, stars, downloads, updated])
+    rows.sort(key=lambda r: r[1])
+    return rows
 
 
 def main() -> None:
-    integrations = load_list(SRC / "integration.json")
-    plugins = load_list(SRC / "plugin.json")
+    integ = load_json(SRC / "integration.json") or []
+    plug = load_json(SRC / "plugin.json") or []
+    mi = build_index(load_json(SRC / "meta-integration.json"))
+    mp = build_index(load_json(SRC / "meta-plugin.json"))
+    print(f"元数据索引：integration={len(mi)} plugin={len(mp)}")
 
-    def pack(items: list[str]) -> list[list[str]]:
-        seen: set[str] = set()
-        rows: list[list[str]] = []
-        for repo in items:
-            if "/" not in repo:
-                continue
-            key = repo.lower()
-            if key in seen:
-                continue
-            seen.add(key)
-            rows.append([repo, norm_domain(repo)])
-        rows.sort(key=lambda r: r[1])
-        return rows
+    ir = rows_for(integ, mi)
+    pr = rows_for(plug, mp)
 
+    with_ver_i = sum(1 for r in ir if r[3])
+    with_ver_p = sum(1 for r in pr if r[3])
     doc = {
-        "schema": 1,
+        "schema": 2,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "source": "https://github.com/hacs/default",
-        # 每条 [owner/repo, domain]
-        "integrations": pack(integrations),
-        "plugins": pack(plugins),
+        "source": "https://github.com/hacs/default + https://data-v2.hacs.xyz",
+        "columns": COLUMNS,
+        "integrations": ir,
+        "plugins": pr,
     }
     OUT.write_text(json.dumps(doc, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     size = OUT.stat().st_size
     print(f"写入 {OUT}")
-    print(f"  integrations={len(doc['integrations'])} plugins={len(doc['plugins'])} "
-          f"bytes={size} ({size/1024:.1f} KB)")
+    print(f"  integrations={len(ir)}（带版本 {with_ver_i}，"
+          f"{with_ver_i*100//max(1,len(ir))}%）")
+    print(f"  plugins={len(pr)}（带版本 {with_ver_p}，"
+          f"{with_ver_p*100//max(1,len(pr))}%）")
+    print(f"  bytes={size} ({size/1024/1024:.2f} MB)")
 
 
 if __name__ == "__main__":
