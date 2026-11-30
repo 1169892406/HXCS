@@ -716,12 +716,64 @@
     rpc('plugin.tool.call', { tool: 'catalog_list', args: {} })
       .then(function (res) {
         if (my !== catalogSeq) return; // 有更新的请求在跑，丢弃旧结果
-        renderCatalog({ data: res });
+        // ★ 再把内置 HACS 目录的 HA 集成全量取回来合并（2026-11-30 用户：
+        //   「正常 hxcs 有几千个插件啊」——注册表 index.json 只有人工维护的
+        //   几条，真正的几千条在内置 hacs_catalog.json 里）。
+        //   分页拉（每页 200，上限），拼成与目录同形的条目再一起渲染。
+        return fetchAllHacs().then(function (hacsRows) {
+          if (my !== catalogSeq) return;
+          res = res || {};
+          // 工具返回值可能已被平台解包，也可能是 {ok,data} 双信封 —— 两种都接受，
+          // 认"带 plugins 的那一层"。之前只取 res.data 导致注册表 4 条 prebuilt 丢失
+          // （页脚显示 HXCS 0 个）。
+          var idx = (res && res.plugins) ? res : ((res.data && res.data.plugins) ? res.data : {});
+          var plugins = (idx.plugins || []).slice();
+          // 不去重：hacs_catalog 是**全量上游目录**（6113 条），注册表里那条
+          // midea_ac_lan 与 HACS 的 midea_ac_lan 是同一来源但两条记录 —— 表格本来就是
+          // "注册表清单 + 上游全量"，去重会让总数少 62 条（用户要看的是完整目录）。
+          hacsRows.forEach(function (r) {
+            if (!r || !r.domain) return;
+            plugins.push({
+              plugin_id: r.domain,
+              name: r.domain,
+              version: '',
+              type: 'ha_integration',
+              license: '',
+              source_repo: r.repo,
+              __hacs: true,
+            });
+          });
+          idx.plugins = plugins;
+          renderCatalog({ data: idx });
+        });
       })
       .catch(function (e) {
         if (my !== catalogSeq) return;
         renderCatalog({ error: e });
       });
+  }
+
+  /** 分页拉完内置 HACS 目录的「集成」全部条目（服务端分页，每页 200）。 */
+  function fetchAllHacs() {
+    var acc = [];
+    var page = 1;
+    var PAGE = 200;
+    function step() {
+      return rpc('plugin.tool.call', {
+        tool: 'hacs_catalog',
+        args: { kind: 'integration', page: page, page_size: PAGE },
+      }).then(function (r) {
+        if (!r || r.ok === false) return acc;          // 工具未放行/失败：静默返回已拿到的
+        var d = r.data || r;
+        acc = acc.concat(d.items || []);
+        if (d.has_more && page < 40) {                  // 上限保护，避免无限翻页
+          page += 1;
+          return step();
+        }
+        return acc;
+      });
+    }
+    return step();
   }
 
   function renderCatalogPlaceholder() {
