@@ -3,7 +3,7 @@
   "api_version": "2",
   "plugin_id": "homex.hxcs",
   "name": "HXCS 社区商店",
-  "version": "1.4.1",
+  "version": "1.4.3",
   "type": "service_integration",
   "runtime": "python",
   "publisher": {
@@ -16,7 +16,7 @@
     "ui": "ui/index.html",
     "ui_default": "native"
   },
-  "description": "HOMEX Community Store：社区插件商店 + HA 兼容运行时。安装后开启「社区插件」显示社区注册表中的第三方插件；开启「兼容 HA 插件」后可加载并运行 HA 风格集成包。单插件，无独立进程，无独立端口。",
+  "description": "HOMEX Community Store：社区插件商店 + HA 兼容运行时。安装后开启「社区插件」显示社区注册表中的插件；开启「兼容 HA 插件」后可加载并运行 HA 风格集成包。单插件，无独立进程，无独立端口。",
   "permissions": [
     "network.outbound",
     "config.read"
@@ -29,7 +29,7 @@
         "type": "boolean",
         "default": false,
         "title": "启用社区插件",
-        "description": "开启后市场页显示社区注册表中的第三方插件。"
+        "description": "开启后市场页显示社区注册表中的插件。"
       },
       "ha_compat_enabled": {
         "type": "boolean",
@@ -196,10 +196,10 @@
         "title": "安装集成"
       },
       {
-        "name": "hacs_catalog",
-        "title": "浏览 HACS 商店",
+        "name": "catalog_browse",
+        "title": "浏览上游目录",
         "risk": "low",
-        "description": "浏览 HACS 官方目录（内置 6113 集成 + 1365 前端卡片），服务端搜索与分页",
+        "description": "浏览内置的上游插件目录，服务端搜索与分页",
         "args_schema": {
           "type": "object",
           "properties": {
@@ -229,8 +229,8 @@
         }
       },
       {
-        "name": "hacs_install",
-        "title": "安装 HACS 集成",
+        "name": "catalog_install",
+        "title": "安装上游条目",
         "risk": "medium",
         "description": "按仓库解析最新 release 的 <domain>.zip 并安装进 HA 兼容运行时",
         "args_schema": {

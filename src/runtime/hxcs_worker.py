@@ -1195,7 +1195,7 @@ class HxcsWorker:
         self._hacs_cache = json.loads(path.read_text(encoding="utf-8"))
         return self._hacs_cache
 
-    def op_hacs_catalog(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def op_catalog_browse(self, payload: dict[str, Any]) -> dict[str, Any]:
         """HACS 商店浏览：对内置目录做**服务端**搜索/分页。
 
         ## 为什么要服务端分页（别在前端切）
@@ -1264,7 +1264,7 @@ class HxcsWorker:
             "type": typ,
         }
 
-    def op_hacs_install(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def op_catalog_install(self, payload: dict[str, Any]) -> dict[str, Any]:
         """安装一条 HACS 目录条目：按 source_repo 解析最新 release 的 <domain>.zip，
         下载后复用 op_integration_install 的落地+自动加载逻辑。
 
@@ -1297,6 +1297,14 @@ class HxcsWorker:
             "loaded": inner.get("loaded"),
             "load_error": inner.get("load_error"),
         }
+
+    # 旧工具名别名（2026-12-01 工具契约通用化）：平台侧不应出现品牌名，
+    # 新名见 manifest.provides.tools 的 catalog_browse / catalog_install。
+    def op_hacs_catalog(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.op_catalog_browse(payload)
+
+    def op_hacs_install(self, payload: dict[str, Any]) -> dict[str, Any]:
+        return self.op_catalog_install(payload)
 
     def _download_release_asset(self, url: str) -> bytes:
         """下载 GitHub release 资产，**带镜像回退**（2026-11-30 实测）。

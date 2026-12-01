@@ -762,7 +762,7 @@
     var PAGE = 200;
     function step() {
       return rpc('plugin.tool.call', {
-        tool: 'hacs_catalog',
+        tool: 'catalog_browse',
         args: { kind: 'integration', page: page, page_size: PAGE },
       }).then(function (r) {
         if (!r || r.ok === false) return acc;          // 工具未放行/失败：静默返回已拿到的
