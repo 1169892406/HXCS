@@ -83,10 +83,10 @@
     {
       "plugin_id": "homex.hxcs",
       "name": "HXCS 社区商店",
-      "version": "1.4.3",
+      "version": "1.4.4",
       "type": "prebuilt",
       "description": "社区插件商店 + 集成兼容运行时。内置上游插件目录（含名称/版本/简介/星数），支持搜索/分页/一键安装；安装时按仓库解析最新 release 的 <domain>.zip 并加载。",
-      "package_url": "plugins/hxcs/releases/homex.hxcs-1.4.3.hpkg",
+      "package_url": "plugins/hxcs/releases/homex.hxcs-1.4.4.hpkg",
       "source_repo": "https://github.com/1169892406/HXCS",
       "license": "MIT",
       "github_stars": 1,
@@ -98,7 +98,7 @@
         "network.outbound",
         "config.read"
       ],
-      "package_sha256": "e13d193695999b056a7c3b1b8d72693b7e0f11feefc2571d799cebbf1fa15997"
+      "package_sha256": "2e9b7482d4cf24345dbb46a06955e430afa65cbe624feb0b857310e6ddc0887c"
     },
     {
       "plugin_id": "hx.mqtt_broker",

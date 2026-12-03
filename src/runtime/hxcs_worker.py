@@ -1508,11 +1508,22 @@ class HxcsWorker:
         if not keep_files and target is not None and target.is_dir():
             import shutil
             shutil.rmtree(target, ignore_errors=True)
+        path_deleted = bool(target and not target.exists())
         return {
             "domain": domain,
             "removed_entries": removed_entries,
-            "path_deleted": bool(target and not target.exists()),
+            "path_deleted": path_deleted,
             "disabled_only": keep_files,
+            # ## removed：给平台看的明确卸载回执（2026-12-03）
+            #
+            # 平台为代管对象留有一份持久登记（界面列表的数据源，插件不可用时也在）。
+            # 那份登记**只增不删**：清单里没出现的对象不会被当成删除——因为"这次没扫到"
+            # 不等于"用户卸载了"（详见平台 derived_api.go 的说明，那条保护不能破）。
+            # 所以卸载这件事必须由这里**明确说出来**：
+            #   · 停用（keep_files=true）⇒ False：对象还在，只是没加载；
+            #   · 卸载且文件确实已删除 ⇒ True：平台据此删除对应的持久登记。
+            # 只在文件真的删掉后才为真，避免"卸载失败却把登记清了"。
+            "removed": (not keep_files) and path_deleted,
         }
 
     def _autoload_integrations(self) -> tuple[list[str], list[str]]:
