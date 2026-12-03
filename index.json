@@ -1,6 +1,6 @@
 {
   "registry_version": "1",
-  "updated_at": "2026-12-01T05:57:19Z",
+  "updated_at": "2026-12-01T06:05:43Z",
   "trust_root": {
     "key_id": "hxcs-community",
     "public_key_b64": "sIj14U1dua4pFbC9/PZN7ehtmI/ICHlO6CS1SMkMXbI=",
@@ -31,10 +31,10 @@
     {
       "plugin_id": "homex.xiaomi_miot",
       "name": "HX-MI",
-      "version": "2.0.0-alpha.173",
+      "version": "2.0.0-alpha.206",
       "type": "prebuilt",
       "description": "接入小米米家设备：多账号登录与 Token 自动续期（过期自动重登）、云端设备同步、局域网直连控制、设备健康巡检、红外遥控学习与下发。同步与检查双页签合并。",
-      "package_url": "plugins/hx-mi/releases/homex.xiaomi_miot-2.0.0-alpha.173.hpkg",
+      "package_url": "plugins/hx-mi/releases/homex.xiaomi_miot-2.0.0-alpha.206.hpkg",
       "source_repo": "https://github.com/1169892406/HX-MI",
       "license": "MIT",
       "publisher": {
@@ -58,34 +58,15 @@
         "event.publish",
         "event.subscribe"
       ],
-      "package_sha256": "4ff5d324223ad798872f51b37c695c8ddc49b0c028cddfcf4a15995a32418b18",
+      "package_sha256": "4ef9dbdeb01f2f20eaa9f4391aff4f5ff84d6a25eca204718f4ede64567c233a",
       "github_stars": 1
-    },
-    {
-      "plugin_id": "midea_ac_lan",
-      "name": "Midea AC LAN",
-      "version": "2026.10.0",
-      "type": "ha_integration",
-      "description": "美的空调局域网控制集成：自动发现或手动添加设备，支持空调/风扇/灯光/加湿器等实体，无需云端。",
-      "package_url": "plugins/midea-ac-lan/releases/midea_ac_lan-2026.10.0.zip",
-      "source_repo": "https://github.com/wuwentao/midea_ac_lan",
-      "license": "MIT",
-      "publisher": {
-        "id": "hx-community",
-        "display_name": "HX Community"
-      },
-      "permissions": [
-        "network.lan"
-      ],
-      "package_sha256": "0b1e335bdd9a2a1fd488f55b02965da77ac37053de263c6c702c67800075fa50",
-      "github_stars": 1930
     },
     {
       "plugin_id": "homex.hxcs",
       "name": "HXCS 社区商店",
       "version": "1.4.4",
       "type": "prebuilt",
-      "description": "社区插件商店 + 集成兼容运行时。内置上游插件目录（含名称/版本/简介/星数），支持搜索/分页/一键安装；安装时按仓库解析最新 release 的 <domain>.zip 并加载。",
+      "description": "社区插件商店 + HA 兼容运行时。新增：内置 HACS 官方商店目录（6113 个 HA 集成 + 1365 个前端卡片），支持搜索/分页/一键安装；安装时按仓库自动解析最新 release 的 <domain>.zip 并加载。",
       "package_url": "plugins/hxcs/releases/homex.hxcs-1.4.4.hpkg",
       "source_repo": "https://github.com/1169892406/HXCS",
       "license": "MIT",
